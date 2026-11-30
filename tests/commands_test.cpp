@@ -42,6 +42,19 @@ TEST(Grammar, TypeSelectsNamesAndTypedOverloads) {
   EXPECT_FALSE(parse_command("%type x y").error.empty());
 }
 
+TEST(Grammar, AssemblySelectsNamesAndTypedOverloads) {
+  for (const char* input : {"%asm add", "%asm ns::Point::add", "%asm _Z3addii",
+                            "%asm 'ns::Point::add(int, double) const'"}) {
+    const auto cmd = parse_command(input);
+    EXPECT_EQ(cmd.kind, CommandKind::Asm);
+    EXPECT_TRUE(cmd.error.empty()) << cmd.error;
+    ASSERT_TRUE(cmd.symbol);
+  }
+  EXPECT_FALSE(parse_command("%asm").error.empty());
+  EXPECT_FALSE(parse_command("%asm add extra").error.empty());
+  EXPECT_TRUE(contains(command_names(), "%asm"));
+}
+
 TEST(Grammar, BangPreservesRawShellTextAndNeverContinues) {
   const std::string script = "printf '%s' \"$PWD\" | cat; printf '%s' '`literal`'";
   const auto cmd = parse_command("  ! " + script);
@@ -791,7 +804,7 @@ TEST(Dispatch, QuitStopsAndHelpListsCommands) {
   for (const std::string& name : command_names()) {
     EXPECT_NE(out.str().find(name), std::string::npos) << name;
   }
-  EXPECT_EQ(command_names().size(), 34u);
+  EXPECT_EQ(command_names().size(), 36u);
 }
 
 TEST(Dispatch, PathsShowsConfiguredDirectoriesAndLoaderSettings) {

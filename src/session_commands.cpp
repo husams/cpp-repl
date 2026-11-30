@@ -195,9 +195,11 @@ CommandResult execute_command(LibraryManager& libs, CppInterpreter& cpp,
                             inspection_colors_enabled());
     return {true, result.has_value()};
   }
-  if (cmd.kind == CommandKind::Type && cmd.error.empty()) {
+  if ((cmd.kind == CommandKind::Type || cmd.kind == CommandKind::Asm) && cmd.error.empty()) {
     std::string error;
-    const auto type = cpp.symbol_type(cmd.symbol->value, error);
+    const auto type = cmd.kind == CommandKind::Asm
+        ? cpp.symbol_assembly(cmd.symbol->value, error)
+        : cpp.symbol_type(cmd.symbol->value, error);
     out << (type ? *type : "error: " + error + '\n');
     return {true, type.has_value()};
   }
