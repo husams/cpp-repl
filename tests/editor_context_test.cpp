@@ -21,6 +21,49 @@ bool has(const std::vector<std::string>& names, const std::string& name) {
   return std::find(names.begin(), names.end(), name) != names.end();
 }
 
+TEST(EditorContextTest, CommandNamesUseSemanticScopesWithoutCallInsertion) {
+  std::string error;
+  auto cpp = CppInterpreter::create({}, error);
+  ASSERT_NE(cpp, nullptr) << error;
+  ASSERT_TRUE(cpp->execute(
+      "namespace command_scope { struct Record { static int method(int); "
+      "private: static int hidden; }; using Alias = Record; using Number = int; "
+      "enum Choice { first }; int function(int); int function(double); int value; }"));
+  ASSERT_TRUE(cpp->execute("namespace command_alias = command_scope;"));
+
+  EXPECT_TRUE(has(cpp->complete_symbol_name("command_sc", true).names, "command_scope::"));
+  EXPECT_EQ(cpp->complete_symbol_name("command_sc").names,
+            std::vector<std::string>{"command_scope::"});
+  const auto records = cpp->complete_symbol_name("command_scope::", true);
+  EXPECT_TRUE(has(records.names, "command_scope::Record"));
+  EXPECT_TRUE(has(records.names, "command_scope::Alias"));
+  EXPECT_FALSE(has(records.names, "command_scope::Number"));
+  EXPECT_FALSE(has(records.names, "command_scope::Choice"));
+  EXPECT_FALSE(has(records.names, "command_scope::value"));
+  EXPECT_TRUE(has(cpp->complete("command_alias::Rec").names, "Record"));
+  EXPECT_TRUE(has(cpp->complete_symbol_name("::command_scope::Rec", true).names, "::command_scope::Record"));
+
+  const auto function = cpp->complete_symbol_name("command_scope::fun");
+  EXPECT_EQ(function.prefix, "command_scope::fun");
+  EXPECT_EQ(function.names, std::vector<std::string>{"command_scope::function"});
+  for (const auto& item : function.items) EXPECT_FALSE(item.insert_call);
+  EXPECT_TRUE(has(cpp->complete_symbol_name("command_scope::Record::hid").names, "command_scope::Record::hidden"));
+  EXPECT_FALSE(has(cpp->complete("command_scope::Record::hid").names, "hidden"));
+  EXPECT_TRUE(has(cpp->complete_symbol_name("command_scope::Record::hid").names, "command_scope::Record::hidden"));
+  EXPECT_TRUE(has(cpp->complete_symbol_name("command_scope::Record::met").names, "command_scope::Record::method"));
+  EXPECT_FALSE(has(cpp->complete_symbol_name("ret").names, "return"));
+  EXPECT_TRUE(has(cpp->complete_symbol_name("").names, "command_scope::"));
+
+  // A new incremental TU invalidates results, including record-only results.
+  EXPECT_TRUE(cpp->complete_symbol_name("command_scope::Later", true).names.empty());
+  ASSERT_TRUE(cpp->execute("namespace command_scope { struct Later {}; }"));
+  EXPECT_TRUE(has(cpp->complete_symbol_name("command_scope::Later", true).names, "command_scope::Later"));
+  ASSERT_TRUE(cpp->execute("using namespace command_scope;"));
+  EXPECT_TRUE(has(cpp->complete("fun").names, "function"));
+  EXPECT_TRUE(cpp->complete_symbol_name("fun").names.empty());
+  EXPECT_EQ(cpp->evaluate("21 * 2"), "(int) 42\n");
+}
+
 TEST(EditorContextTest, CompletesStatementKeywordsInsideFunctions) {
   std::string error;
   auto cpp = CppInterpreter::create({}, error);
@@ -144,6 +187,7 @@ TEST(EditorContextTest, LargeHeaderSessionAnalysisAvoidsRepeatedNamespaceImports
   auto cpp = CppInterpreter::create({"-I" + tree.quoted.string()}, error);
   ASSERT_NE(cpp, nullptr) << error;
   ASSERT_TRUE(cpp->execute("#include \"large_editor.hpp\""));
+  ASSERT_TRUE(cpp->execute("using namespace editor_large;"));
   // Interactive startup prepares the header cache before accepting keystrokes.
   cpp->prepare_editor();
   ASSERT_FALSE(cpp->editor_pch_path().empty()) << cpp->editor_pch_status();
@@ -154,14 +198,28 @@ TEST(EditorContextTest, LargeHeaderSessionAnalysisAvoidsRepeatedNamespaceImports
   const auto tokens = cpp->semantic_tokens("editor_large::symbol_29999(42)");
   const auto colored = std::chrono::steady_clock::now();
   EXPECT_FALSE(tokens.empty());
+  const auto command = cpp->complete_symbol_name("editor_large::symbol_2999");
+  const auto command_completed = std::chrono::steady_clock::now();
+  EXPECT_TRUE(has(command.names, "editor_large::symbol_29999"));
+  const auto unqualified = cpp->complete("symbol_2999");
+  const auto unqualified_completed = std::chrono::steady_clock::now();
+  EXPECT_TRUE(has(unqualified.names, "symbol_29999"));
   const auto completion_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(completed - start).count();
   const auto coloring_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(colored - completed).count();
+  const auto command_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(command_completed - colored).count();
+  const auto unqualified_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(unqualified_completed - command_completed).count();
   std::cout << "large header (30,000 symbols, 3,000 namespace declarations): completion="
-            << completion_ms << "ms coloring=" << coloring_ms << "ms\n";
+            << completion_ms << "ms coloring=" << coloring_ms
+            << "ms command completion=" << command_ms
+            << "ms unqualified completion=" << unqualified_ms << "ms\n";
   EXPECT_LT(completion_ms, 1500);
   EXPECT_LT(coloring_ms, 1500);
+  EXPECT_LT(command_ms, 1500);
+  EXPECT_LT(unqualified_ms, 1500);
   EXPECT_EQ(cpp->evaluate("21 * 2"), std::optional<std::string>("(int) 42\n"));
 }
 

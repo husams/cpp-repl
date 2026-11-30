@@ -43,6 +43,15 @@ with tempfile.TemporaryDirectory() as cwd:
             ("keyword_body", b" 42;\r"),
             ("keyword_close", b"}\r", True),
             ("keyword_value", b"keyword_pty()\r", True),
+            ("command_definitions", b"namespace command_pty { struct Record { int field; static int method(int); private: static int hidden; }; using Alias = Record; int function(int); int function(double); }\r", True),
+            ("command_scope", b"%info command_p\t"),
+            ("command_function", b"fun\t"),
+            ("command_info", b"\r", True),
+            ("command_record", b"%class command_pty::Al\t\r", True),
+            ("command_fields", b"%fields command_pty::Rec\t\r", True),
+            ("command_method", b"%type command_pty::Record::met\t\r", True),
+            ("command_private", b"%define command_pty::Record::hid\t"),
+            ("cancel_private", b"\x03", True),
             ("quit", b"%quit\r"),
         ],
     )
@@ -75,6 +84,21 @@ with tempfile.TemporaryDirectory() as cwd:
           "return" in plain(out["keyword_return"]) and
           "error:" not in plain(out["keyword_close"]) and
           "(int) 42" in plain(out["keyword_value"]))
+    check("command completion navigates namespaces and inserts names without calls",
+          "%info command_pty::" in plain(out["command_scope"]) and
+          "%info command_pty::function" in plain(out["command_function"]) and
+          "function()" not in plain(out["command_function"]) and
+          "error:" not in plain(out["command_info"]))
+    check("record command completion accepts aliases and preserves qualification",
+          "%class command_pty::Alias" in plain(out["command_record"]) and
+          "error:" not in plain(out["command_record"]) and
+          "%fields command_pty::Record" in plain(out["command_fields"]) and
+          "field" in plain(out["command_fields"]) and
+          "error:" not in plain(out["command_fields"]))
+    check("command completion includes methods and private static members",
+          "%type command_pty::Record::method" in plain(out["command_method"]) and
+          "error:" not in plain(out["command_method"]) and
+          "%define command_pty::Record::hidden" in plain(out["command_private"]))
     if helpers["failures"]:
         for key, value in out.items():
             print(f"{key}: {plain(value)}")

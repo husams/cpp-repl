@@ -65,8 +65,8 @@ class CppInterpreter {
   std::optional<std::string> evaluate(const std::string& code);
 
   struct Completions {
-    std::vector<std::string> names;  // sorted; each starts with `prefix`
-    std::string prefix;              // the identifier being completed
+    std::vector<std::string> names;  // sorted insertion candidates
+    std::string prefix;              // text before the cursor to replace
     std::vector<CompletionItem> items;
     std::vector<std::string> signatures;
     std::vector<CompletionItem> signature_items;
@@ -77,6 +77,10 @@ class CppInterpreter {
   // structured overloads and signature help. Imports current session declarations
   // into a disposable compiler; edited input is never executed.
   Completions complete(const std::string& code);
+  // Complete command operands through Clang, without enumerating session symbols.
+  // Namespaces are offered with :: so callers can continue into their scope.
+  // Inserts qualified declaration names, as required by inspection commands.
+  Completions complete_symbol_name(const std::string& name, bool records_only = false);
   // Signature metadata without enumerating the entire external symbol table.
   Completions signatures(const std::string& code);
   std::vector<SemanticToken> semantic_tokens(const std::string& code);
@@ -169,9 +173,11 @@ class CppInterpreter {
   bool update_compile_options(const std::vector<std::string>& flags,
                               bool replace, const std::string& file,
                               std::string& error);
-  Completions complete_editor(const std::string& code, bool signatures_only);
+  Completions complete_editor(const std::string& code, bool signatures_only,
+                             CompletionMode mode = CompletionMode::Code);
   EditorAnalysis analyze_editor_input(const std::string& code, bool completion,
-                                      bool signatures_only = false);
+                                      bool signatures_only = false,
+                                      CompletionMode mode = CompletionMode::Code);
 
   struct FileCompileOptions {
     bool replace_database = false;
@@ -218,6 +224,9 @@ class CppInterpreter {
   std::vector<std::string> completion_args_;
   Completions completion_cache_;
   bool completion_signatures_only_ = false;
+  CompletionMode completion_mode_ = CompletionMode::Code;
+  const void* editor_identifiers_context_ = nullptr;
+  std::vector<std::string> editor_identifiers_;
 };
 
 }  // namespace example
