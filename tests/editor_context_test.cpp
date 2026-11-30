@@ -113,6 +113,39 @@ struct IncludeTree {
   ~IncludeTree() { std::filesystem::remove_all(root); }
 };
 
+TEST(EditorContextTest, CommandNamesIncludeLoadedSystemHeaderDeclarations) {
+  IncludeTree tree;
+  std::ofstream(tree.system / "completion_policy.hpp")
+      << "#pragma once\n"
+         "struct CompletionPolicySystemRecord {};\n"
+         "int completion_policy_system_function(int);\n"
+         "namespace completion_policy_system { struct Record {}; }\n";
+  std::string error;
+  auto cpp = CppInterpreter::create({"-isystem", tree.system.string()}, error);
+  ASSERT_NE(cpp, nullptr) << error;
+
+  EXPECT_FALSE(has(cpp->complete_symbol_name("CompletionPolicySystem", true).names,
+                   "CompletionPolicySystemRecord"));
+  ASSERT_TRUE(cpp->execute("#include <completion_policy.hpp>"));
+  ASSERT_TRUE(cpp->execute("struct CompletionPolicyUserRecord {};"));
+
+  const auto records = cpp->complete_symbol_name("", true);
+  EXPECT_TRUE(has(records.names, "CompletionPolicySystemRecord"));
+  EXPECT_TRUE(has(records.names, "CompletionPolicyUserRecord"));
+  EXPECT_TRUE(has(cpp->complete_symbol_name("CompletionPolicySystem", true).names,
+                  "CompletionPolicySystemRecord"));
+  EXPECT_TRUE(has(cpp->complete_symbol_name("completion_policy_system::Rec", true).names,
+                  "completion_policy_system::Record"));
+  const auto function = cpp->complete_symbol_name("completion_policy_system_fun");
+  EXPECT_TRUE(has(function.names, "completion_policy_system_function"));
+  EXPECT_FALSE(has(cpp->complete_symbol_name("completion_policy_system_fun", true).names,
+                   "completion_policy_system_function"));
+  for (const auto& item : function.items) EXPECT_FALSE(item.insert_call);
+
+  ASSERT_TRUE(cpp->execute("#include <vector>"));
+  EXPECT_TRUE(has(cpp->complete_symbol_name("std::vec", true).names, "std::vector"));
+}
+
 TEST(EditorContextTest, IncludePathCompletionReportsReplacementPrefix) {
   IncludeTree tree;
   std::string error;
