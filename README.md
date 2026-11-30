@@ -1020,6 +1020,12 @@ session's global scope and accesses members using ordinary C++ access rules.
   members, for example `%info project::Wid<Tab>`. Command operands insert
   qualified declaration names without call parentheses. Record operands
   include record aliases, and inspection operands can complete private members.
+  Declarations from loaded system headers are eligible alongside user
+  declarations, even for unqualified operands or an empty prefix. For example,
+  after `#include <vector>`, `%class std::vec<Tab>` offers `std::vector`.
+  Unqualified lists can also contain system-header globals; they are not
+  restricted to user declarations. The usual prefix, declaration-kind and
+  name filters still apply, including exclusion of names starting with `__`.
   Candidate names are filtered before formatting signatures or documentation.
   Unqualified completion's fallback uses a cached prefix index of Clang
   identifiers, then checks matching names through Clang's scope lookup; it does
