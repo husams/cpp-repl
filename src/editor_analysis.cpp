@@ -2,6 +2,7 @@
 #include "diagnostic_scope.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <iterator>
 #include <map>
 #include <set>
@@ -17,6 +18,7 @@
 #include "clang/AST/ExternalASTSource.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/TypeLoc.h"
+#include "clang/Basic/DiagnosticSema.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/FrontendActions.h"
@@ -41,6 +43,13 @@
 
 namespace example {
 namespace {
+
+// The cancel flag of the analysis running on this thread, if any.
+thread_local const std::atomic<bool>* cancel_flag = nullptr;
+
+bool cancelled() {
+  return cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed);
+}
 
 SemanticKind kind_of(const clang::NamedDecl* decl) {
   if (const auto* templ = llvm::dyn_cast<clang::FunctionTemplateDecl>(decl)) {
@@ -1129,6 +1138,11 @@ class SessionImporter : public clang::ASTImporter {
 
 protected:
   llvm::Expected<clang::Decl*> ImportImpl(clang::Decl* decl) override {
+    if (cancelled()) {
+      // Fails every pending import at once, so a cancelled analysis unwinds
+      // quickly; the disposable compiler is discarded afterwards.
+      return llvm::make_error<clang::ASTImportError>(clang::ASTImportError::UnsupportedConstruct);
+    }
     if (auto* source = llvm::dyn_cast<clang::RequiresExprBodyDecl>(decl)) {
       // Requires-expression bodies are scoped under the function whose
       // constraints they evaluate. Importing that parent can revisit this body
@@ -1308,6 +1322,14 @@ class SessionSource : public clang::ExternalSemaSource {
   const EditorPchCache::DeclSnapshot* decl_snapshot_;
   clang::CompilerInstance& parent_;
   clang::TranslationUnitDecl* child_;
+  clang::Preprocessor& child_preprocessor_;
+  // Signature requests discard every candidate, so nothing needs enumerating.
+  const bool enumerate_names_;
+  // Set when a session declaration could not be brought into the analysis.
+  bool& imports_failed_;
+  // While a namespace or the translation unit is being enumerated for
+  // completion: the typed prefix, so only declarations that can match are imported.
+  std::string enumeration_prefix_;
   bool loaded_ = false;
   unsigned import_depth_ = 0;
   bool draining_global_overloads_ = false;
@@ -1316,10 +1338,57 @@ class SessionSource : public clang::ExternalSemaSource {
   std::set<const clang::DeclContext*> loaded_namespaces_;
   std::set<std::pair<const clang::DeclContext*, std::string>> pending_lookups_;
   std::set<clang::DeclarationName> drained_global_names_;
+  // Global operator new/delete overloads are not completed with the other
+  // names: some headers declare ones that take the whole AST library's types,
+  // and importing them costs seconds. They matter only to a new or delete
+  // expression, so they are completed when the lexer meets one of those words.
+  std::set<clang::DeclarationName> deferred_allocation_names_;
+  bool allocation_functions_wanted_ = false;
+
+  static bool is_allocation_function_name(clang::DeclarationName name) {
+    if (name.getNameKind() != clang::DeclarationName::CXXOperatorName) {
+      return false;
+    }
+    switch (name.getCXXOverloadedOperator()) {
+    case clang::OO_New:
+    case clang::OO_Delete:
+    case clang::OO_Array_New:
+    case clang::OO_Array_Delete:
+      return true;
+    default:
+      return false;
+    }
+  }
 
   bool already_in_pch_prefix(const clang::Decl* decl) const {
     return decl_snapshot_ && decl_snapshot_->count(decl) &&
            !llvm::isa<clang::NamespaceDecl, clang::UsingDirectiveDecl>(decl);
+  }
+
+  // Completion lists only names that start with what was typed. A declaration
+  // whose name cannot match is skipped, unless it makes other names visible:
+  // inline and anonymous namespaces, using directives, unscoped enums
+  // (enumerators) and unnamed records (anonymous unions).
+  bool can_match_prefix(const clang::Decl* decl) const {
+    if (enumeration_prefix_.empty() || llvm::isa<clang::UsingDirectiveDecl>(decl)) {
+      return true;
+    }
+    if (const auto* space = llvm::dyn_cast<clang::NamespaceDecl>(decl)) {
+      if (space->isInline() || space->isAnonymousNamespace()) {
+        return true;
+      }
+    }
+    if (const auto* enumeration = llvm::dyn_cast<clang::EnumDecl>(decl)) {
+      if (!enumeration->isScoped()) {
+        return true;
+      }
+    }
+    const auto* named = llvm::dyn_cast<clang::NamedDecl>(decl);
+    if (!named || named->getDeclName().isEmpty()) {
+      return true;
+    }
+    const auto* identifier = named->getIdentifier();
+    return identifier && identifier->getName().starts_with(enumeration_prefix_);
   }
 
   void drain_global_overloads() {
@@ -1331,6 +1400,10 @@ class SessionSource : public clang::ExternalSemaSource {
     while (!pending.empty()) {
       const auto name = *pending.begin();
       pending.erase(pending.begin());
+      if (is_allocation_function_name(name) && !allocation_functions_wanted_) {
+        deferred_allocation_names_.insert(name);
+        continue;
+      }
       if (!drained_global_names_.insert(name).second) {
         continue;
       }
@@ -1423,6 +1496,7 @@ class SessionSource : public clang::ExternalSemaSource {
     }
     if (auto error = importer_.ImportDefinition(record->getDefinition())) {
       llvm::consumeError(std::move(error));
+      imports_failed_ = true;
     }
   }
 
@@ -1461,13 +1535,15 @@ class SessionSource : public clang::ExternalSemaSource {
       }
     });
     auto* named = llvm::dyn_cast<clang::NamedDecl>(decl);
-    if (!named || named->isInvalidDecl()) {
+    if (!named || named->isInvalidDecl() || cancelled()) {
       return;
     }
     if (auto* space = llvm::dyn_cast<clang::NamespaceDecl>(named)) {
       if (space->getName().starts_with("__cpp_repl_version_")) {
         for (auto* member : space->decls()) {
-          import(member);
+          if (can_match_prefix(member)) {
+            import(member);
+          }
         }
         return;
       }
@@ -1478,6 +1554,7 @@ class SessionSource : public clang::ExternalSemaSource {
     auto imported = importer_.Import(named);
     if (!imported) {
       llvm::consumeError(imported.takeError());
+      imports_failed_ = true;
       return;
     }
     if (auto* visible = llvm::dyn_cast<clang::NamedDecl>(*imported)) {
@@ -1509,12 +1586,35 @@ public:
   SessionSource(clang::CompilerInstance& child, clang::CompilerInstance& parent,
                 const std::set<std::string>& pch_headers,
                 const EditorPchCache::MacroSnapshot* macro_snapshot,
-                const EditorPchCache::DeclSnapshot* decl_snapshot)
+                const EditorPchCache::DeclSnapshot* decl_snapshot, bool enumerate_names,
+                bool& imports_failed)
       : importer_(child, parent, pch_headers)
       , decl_snapshot_(decl_snapshot)
       , parent_(parent)
-      , child_(child.getASTContext().getTranslationUnitDecl()) {
+      , child_(child.getASTContext().getTranslationUnitDecl())
+      , child_preprocessor_(child.getPreprocessor())
+      , enumerate_names_(enumerate_names)
+      , imports_failed_(imports_failed) {
     copy_session_macros(child.getPreprocessor(), macro_snapshot);
+  }
+
+  // The buffer mentions new, delete or operator: complete their overload sets.
+  void allocation_functions_requested() {
+    if (allocation_functions_wanted_ || cancelled()) {
+      return;
+    }
+    allocation_functions_wanted_ = true;
+    const auto names = std::move(deferred_allocation_names_);
+    deferred_allocation_names_.clear();
+    for (const auto& name : names) {
+      if (!drained_global_names_.insert(name).second) {
+        continue;
+      }
+      for (auto* decl : parent_.getASTContext().getTranslationUnitDecl()->getPrimaryContext()->lookup(
+               name)) {
+        import(decl);
+      }
+    }
   }
 
   void initialize() {
@@ -1535,6 +1635,9 @@ public:
   bool FindExternalVisibleDeclsByName(const clang::DeclContext* context,
                                       clang::DeclarationName name,
                                       const clang::DeclContext*) override {
+    if (cancelled()) {
+      return false;
+    }
     if (context->isTranslationUnit()) {
       const auto key = std::make_pair(context->getPrimaryContext(), name.getAsString());
       if (!pending_lookups_.insert(key).second) {
@@ -1550,6 +1653,10 @@ public:
       if (!parent_name.isEmpty()) {
         for (auto* decl : parent_.getASTContext().getTranslationUnitDecl()->getPrimaryContext()->lookup(
                  parent_name)) {
+          // A declaration from the startup prefix is already in the PCH.
+          if (already_in_pch_prefix(decl)) {
+            continue;
+          }
           import(decl);
           any = true;
         }
@@ -1591,6 +1698,9 @@ public:
     }
     for (auto* space : sources) {
       for (auto* decl : space->lookup(parent_name)) {
+        if (already_in_pch_prefix(decl)) {
+          continue;
+        }
         import(decl);
         any = true;
       }
@@ -1599,6 +1709,21 @@ public:
   }
 
   void completeVisibleDeclsMap(const clang::DeclContext* context) override {
+    if (!enumerate_names_ || cancelled()) {
+      return;
+    }
+    // Names are enumerated for the code-completion point only; the typed
+    // prefix is known by then. An unfiltered or filtered enumeration both
+    // run once per context.
+    struct RestorePrefix {
+      std::string& prefix;
+      std::string saved;
+      ~RestorePrefix() { prefix = std::move(saved); }
+    } restore_prefix{enumeration_prefix_, enumeration_prefix_};
+    enumeration_prefix_ = child_preprocessor_.isCodeCompletionEnabled()
+                              ? child_preprocessor_.getCodeCompletionFilter().str()
+                              : std::string();
+    const bool filtered = !enumeration_prefix_.empty();
     if (!context->isTranslationUnit()) {
       auto* primary = context->getPrimaryContext();
       if (!loaded_namespaces_.insert(primary).second) {
@@ -1612,13 +1737,16 @@ public:
       for (auto* space : sources) {
         for (auto* previous : space->redecls()) {
           for (auto* decl : previous->decls()) {
-            if (!already_in_pch_prefix(decl)) {
+            if (!already_in_pch_prefix(decl) && can_match_prefix(decl)) {
               import(decl);
             }
           }
         }
       }
-      primary->setHasExternalVisibleStorage(false);
+      // A filtered enumeration leaves the namespace open to by-name lookups.
+      if (!filtered) {
+        primary->setHasExternalVisibleStorage(false);
+      }
       return;
     }
     if (loaded_) {
@@ -1628,12 +1756,14 @@ public:
     for (auto* unit = parent_.getASTContext().getTranslationUnitDecl(); unit;
          unit = unit->getPreviousDecl()) {
       for (auto* decl : unit->decls()) {
-        if (!already_in_pch_prefix(decl)) {
+        if (!already_in_pch_prefix(decl) && can_match_prefix(decl)) {
           import(decl);
         }
       }
     }
-    child_->setHasExternalVisibleStorage(false);
+    if (!filtered) {
+      child_->setHasExternalVisibleStorage(false);
+    }
   }
 };
 
@@ -1712,18 +1842,27 @@ public:
 class TokenConsumer : public clang::ASTConsumer {
   EditorAnalysis& result_;
   std::size_t size_;
+  std::vector<clang::Decl*> top_level_;
 
 public:
   TokenConsumer(EditorAnalysis& result, std::size_t size)
       : result_(result)
       , size_(size) {}
 
+  // Only what the parser produced from the edited buffer is colored. The
+  // translation unit also holds every declaration imported from the session,
+  // which can number in the thousands and never belongs to the buffer.
+  bool HandleTopLevelDecl(clang::DeclGroupRef group) override {
+    top_level_.insert(top_level_.end(), group.begin(), group.end());
+    return true;
+  }
+
   void HandleTranslationUnit(clang::ASTContext& context) override {
     TokenVisitor visitor(context, result_, size_);
-    // Traversing the TU asks DeclContext::decls() for external lexical
-    // declarations, which can deserialize the entire PCH. The already-loaded
-    // roots include parser declarations and synthetic top-level statements.
-    for (auto* decl : context.getTranslationUnitDecl()->noload_decls()) {
+    for (auto* decl : top_level_) {
+      if (cancelled()) {
+        return;
+      }
       visitor.TraverseDecl(decl);
     }
   }
@@ -1765,13 +1904,14 @@ class EditorAction : public clang::SyntaxOnlyAction {
   EditorAnalysis& result_;
   std::size_t size_;
   bool collect_tokens_;
+  bool signatures_only_;
   const std::set<std::string>& pch_headers_;
   const EditorPchCache::MacroSnapshot* macro_snapshot_;
   const EditorPchCache::DeclSnapshot* decl_snapshot_;
 
 public:
   EditorAction(clang::CompilerInstance& parent, EditorAnalysis& result, std::size_t size,
-               bool collect_tokens,
+               bool collect_tokens, bool signatures_only,
                const std::set<std::string>& pch_headers,
                const EditorPchCache::MacroSnapshot* macro_snapshot,
                const EditorPchCache::DeclSnapshot* decl_snapshot)
@@ -1779,9 +1919,17 @@ public:
       , result_(result)
       , size_(size)
       , collect_tokens_(collect_tokens)
+      , signatures_only_(signatures_only)
       , pch_headers_(pch_headers)
       , macro_snapshot_(macro_snapshot)
       , decl_snapshot_(decl_snapshot) {}
+
+  // The buffer is a prefix of the session, not a whole program. Clang then
+  // skips the end-of-translation-unit work: instantiating every pending
+  // template (including those inherited from the PCH) and the unused and
+  // undefined-but-used checks. None of that changes what the editor shows,
+  // and it dominated the cost of each analysis.
+  clang::TranslationUnitKind getTranslationUnitKind() override { return clang::TU_Prefix; }
 
   std::unique_ptr<clang::ASTConsumer> CreateASTConsumer(clang::CompilerInstance&,
                                                         llvm::StringRef) override {
@@ -1796,7 +1944,8 @@ public:
     result_.pch_loaded = static_cast<bool>(child.getASTReader());
     auto source = llvm::makeIntrusiveRefCnt<SessionSource>(
         child, parent_, pch_headers_, result_.pch_loaded ? macro_snapshot_ : nullptr,
-        result_.pch_loaded ? decl_snapshot_ : nullptr);
+        result_.pch_loaded ? decl_snapshot_ : nullptr, !signatures_only_,
+        result_.imports_failed);
     if (collect_tokens_) {
       child.getPreprocessor().addPPCallbacks(std::make_unique<MacroExpansionColors>(
           child.getSourceManager(), child.getLangOpts(), result_, size_));
@@ -1827,9 +1976,15 @@ public:
     // recovery inside unfinished bodies or initializers can loop at this token.
     // Preprocessor::Lex passes its mutable result token to this observer through
     // a const reference; normalize only that token in our disposable compiler.
-    child.getPreprocessor().setTokenWatcher([](const clang::Token& token) {
-      if (token.is(clang::tok::annot_repl_input_end)) {
+    auto* session_source = source.get();
+    child.getPreprocessor().setTokenWatcher([session_source](const clang::Token& token) {
+      // A cancelled analysis ends the buffer at the next token.
+      if (token.is(clang::tok::annot_repl_input_end) ||
+          (cancelled() && !token.is(clang::tok::eof))) {
         const_cast<clang::Token&>(token).setKind(clang::tok::eof);
+      } else if (token.isOneOf(clang::tok::kw_new, clang::tok::kw_delete,
+                               clang::tok::kw_operator)) {
+        session_source->allocation_functions_requested();
       }
     });
     child.getPreprocessor().enableIncrementalProcessing(false);
@@ -1837,23 +1992,130 @@ public:
   }
 };
 
+// Interactive input may redefine or re-declare what the session already holds
+// (the new definition shadows the old one). The analysis compiler sees the old
+// and the new declaration side by side, and reports the clash as a redefinition,
+// or as an ambiguous call between the two.
+bool is_redefinition_artifact(unsigned id) {
+  switch (id) {
+  case clang::diag::err_redefinition:
+  case clang::diag::err_redefinition_different_kind:
+  case clang::diag::err_redefinition_different_type:
+  case clang::diag::err_redefinition_different_typedef:
+  case clang::diag::err_redefinition_different_concept:
+  case clang::diag::err_redefinition_different_namespace_alias:
+  case clang::diag::err_ovl_diff_return_type:
+  case clang::diag::err_conflicting_types:
+  case clang::diag::err_ambiguous_reference:
+  case clang::diag::err_ovl_ambiguous_call:
+  case clang::diag::err_ovl_ambiguous_oper_unary:
+  case clang::diag::err_ovl_ambiguous_oper_binary:
+  case clang::diag::err_ovl_ambiguous_member_call:
+  case clang::diag::err_ovl_ambiguous_object_call:
+  case clang::diag::err_ovl_ambiguous_subscript_call:
+  case clang::diag::err_ovl_ambiguous_init:
+    return true;
+  default:
+    return false;
+  }
+}
+
 class EditorDiagnostics : public clang::DiagnosticConsumer {
+  struct Error {
+    std::size_t begin;
+    std::size_t end;
+    std::string message;
+  };
+
   EditorAnalysis& result_;
+  const std::size_t size_;
+  const clang::LangOptions* language_ = nullptr;
+  std::vector<Error> errors_;
+
+  void record(const clang::Diagnostic& diagnostic) {
+    if (!diagnostic.hasSourceManager() || !language_ || diagnostic.getLocation().isInvalid() ||
+        is_redefinition_artifact(diagnostic.getID())) {
+      return;
+    }
+    const auto& manager = diagnostic.getSourceManager();
+    const auto location = manager.getExpansionLoc(diagnostic.getLocation());
+    if (!manager.isWrittenInMainFile(location)) {
+      return;
+    }
+    std::size_t begin = manager.getFileOffset(location);
+    std::size_t end =
+        begin + clang::Lexer::MeasureTokenLength(location, manager, *language_);
+    if (diagnostic.getNumRanges() > 0) {
+      const auto range = diagnostic.getRange(0);
+      const auto range_begin = manager.getExpansionLoc(range.getBegin());
+      auto range_end = manager.getExpansionLoc(range.getEnd());
+      if (range.isTokenRange()) {
+        range_end = clang::Lexer::getLocForEndOfToken(range_end, 0, manager, *language_);
+      }
+      if (range_begin.isValid() && range_end.isValid() &&
+          manager.isWrittenInMainFile(range_begin) && manager.isWrittenInMainFile(range_end) &&
+          manager.getFileOffset(range_end) > manager.getFileOffset(range_begin)) {
+        begin = manager.getFileOffset(range_begin);
+        end = manager.getFileOffset(range_end);
+      }
+    }
+    llvm::SmallString<256> message;
+    diagnostic.FormatDiagnostic(message);
+    errors_.push_back({begin, end, message.str().str()});
+  }
 
 public:
-  explicit EditorDiagnostics(EditorAnalysis& result) : result_(result) {}
+  EditorDiagnostics(EditorAnalysis& result, std::size_t size) : result_(result), size_(size) {}
+
+  void BeginSourceFile(const clang::LangOptions& language, const clang::Preprocessor*) override {
+    language_ = &language;
+  }
+
   void HandleDiagnostic(clang::DiagnosticsEngine::Level level,
                         const clang::Diagnostic& diagnostic) override {
-    if (level >= clang::DiagnosticsEngine::Error && !result_.pch_loaded &&
-        result_.pch_error.empty()) {
+    if (level < clang::DiagnosticsEngine::Error) {
+      return;
+    }
+    if (!result_.pch_loaded && result_.pch_error.empty()) {
       llvm::SmallString<256> message;
       diagnostic.FormatDiagnostic(message);
       result_.pch_error = message.str().str();
     }
+    record(diagnostic);
+  }
+
+  // Errors in the text that are not just unfinished input, first first. Anything
+  // at or after the last character the user typed is still being written: an
+  // open bracket, a missing operand, a half-typed name. The same goes for the
+  // last token, which the next keystroke may extend into a different word.
+  std::vector<EditorDiagnostic> settled_errors(const std::string& code) const {
+    constexpr std::size_t kMaxErrors = 8;
+    const auto last = code.find_last_not_of(" \t\r\n");
+    const std::size_t typed_end = last == std::string::npos ? 0 : last + 1;
+    std::vector<EditorDiagnostic> settled;
+    for (const auto& error : errors_) {
+      if (error.end >= typed_end || error.begin >= size_) {
+        continue;
+      }
+      settled.push_back({error.begin, std::min(error.end, size_), error.message});
+    }
+    std::stable_sort(settled.begin(), settled.end(),
+                     [](const auto& a, const auto& b) { return a.begin < b.begin; });
+    if (settled.size() > kMaxErrors) {
+      settled.resize(kMaxErrors);
+    }
+    return settled;
   }
 };
 
 } // namespace
+
+EditorCancelScope::EditorCancelScope(const std::atomic<bool>& flag)
+    : previous_(cancel_flag) {
+  cancel_flag = &flag;
+}
+
+EditorCancelScope::~EditorCancelScope() { cancel_flag = previous_; }
 
 const char* semantic_kind_name(SemanticKind kind) {
   switch (kind) {
@@ -1895,8 +2157,8 @@ EditorAnalysis analyze_editor(std::unique_ptr<clang::CompilerInstance> compiler,
   }
   DiagnosticClientScope diagnostics(session.getDiagnostics(),
       std::make_unique<clang::IgnoringDiagConsumer>(), true);
-  compiler->getDiagnostics().setClient(std::make_unique<EditorDiagnostics>(result).release(),
-                                       true);
+  auto* editor_diagnostics = new EditorDiagnostics(result, code.size());
+  compiler->getDiagnostics().setClient(editor_diagnostics, true);
   const std::string filename = "input_line_[Editor]";
   auto buffer = llvm::MemoryBuffer::getMemBufferCopy(code + "\n;", filename);
   compiler->getPreprocessorOpts().addRemappedFile(filename, buffer.release());
@@ -1913,7 +2175,7 @@ EditorAnalysis analyze_editor(std::unique_ptr<clang::CompilerInstance> compiler,
                                              identifier_names).release());
   }
   auto action =
-      std::make_unique<EditorAction>(session, result, code.size(), !completion,
+      std::make_unique<EditorAction>(session, result, code.size(), !completion, signatures_only,
                                      pch_headers, macro_snapshot, decl_snapshot);
   llvm::CrashRecoveryContext::Enable();
   llvm::CrashRecoveryContext recovery;
@@ -1927,6 +2189,10 @@ EditorAnalysis analyze_editor(std::unique_ptr<clang::CompilerInstance> compiler,
     EditorAnalysis failed;
     failed.pch_error = "editor analysis crashed while using the cached compiler";
     return failed;
+  }
+  result.cancelled = cancelled();
+  if (!completion && !result.cancelled && !result.imports_failed) {
+    result.diagnostics = editor_diagnostics->settled_errors(code);
   }
   std::sort(result.items.begin(), result.items.end(), [](const auto& a, const auto& b) {
     return std::tie(a.priority, a.text, a.label, a.detail) <

@@ -41,7 +41,11 @@
 #include "definition_generation.hpp"
 #include "definition_shadowing.hpp"
 #include "diagnostic_scope.hpp"
+#include "editor_background.hpp"
 #include "editor_pch.hpp"
+#include "editor_theme.hpp"
+#include "execution_guard.hpp"
+#include "input_preparation.hpp"
 #include "interpreter_symbols.hpp"
 #include "interpreter_undo.hpp"
 #include "library_manager.hpp"
@@ -71,19 +75,20 @@
 #include "source_compile_options.hpp"
 #include "source_reload.hpp"
 #include "toolchain_defaults.hpp"
+#include "value_format.hpp"
 
 namespace example {
 
 namespace {
 
 class SourceSetupDiagnostics : public clang::ForwardingDiagnosticConsumer {
-  std::string source_;
+  const std::string& source_;  // follows the file a block add is parsing
   std::size_t prefix_size_;
  public:
   bool failed = false;
-  SourceSetupDiagnostics(clang::DiagnosticConsumer& client, std::string source,
+  SourceSetupDiagnostics(clang::DiagnosticConsumer& client, const std::string& source,
                          std::size_t prefix_size)
-      : clang::ForwardingDiagnosticConsumer(client), source_(std::move(source)),
+      : clang::ForwardingDiagnosticConsumer(client), source_(source),
         prefix_size_(prefix_size) {}
   void HandleDiagnostic(clang::DiagnosticsEngine::Level level,
                         const clang::Diagnostic& diagnostic) override {
@@ -109,8 +114,24 @@ class SourceSetupDiagnostics : public clang::ForwardingDiagnosticConsumer {
   }
 };
 
-void print_value(const clang::Value& value, llvm::raw_ostream& out) {
+void print_value(const clang::Value& value, llvm::raw_ostream& out, ValueRuntime& values) {
+  // Objects are read by their AST type: records, and the types the capture
+  // rewrite does not leave to Clang.
+  if (value.hasValue() && value.getKind() == clang::Value::K_PtrOrObj &&
+      ValueRuntime::formats(value.getType())) {
+    out << values.format(value.getType(), value.getPtr());
+    return;
+  }
 #if LLVM_VERSION_MAJOR >= 22
+  // Clang 22 reads a character pointer's text without checking the address.
+  if (value.hasValue() && value.getKind() == clang::Value::K_PtrOrObj) {
+    const auto type = value.getType().getNonReferenceType().getCanonicalType();
+    if (type->isPointerType() && type->getPointeeType()->isAnyCharacterType()) {
+      const void* pointer = value.getPtr();
+      out << values.format(value.getType(), &pointer);
+      return;
+    }
+  }
   std::string printed;
   llvm::raw_string_ostream stream(printed);
   value.print(stream);
@@ -254,7 +275,9 @@ std::vector<std::string> platform_args(
     if (!sdk.empty()) args.insert(args.end(), {"-isysroot", sdk});
   }
 #endif
-  if (isatty(STDERR_FILENO)) args.emplace_back("-fcolor-diagnostics");
+  if (isatty(STDERR_FILENO) && detect_initial_theme() != Theme::None) {
+    args.emplace_back("-fcolor-diagnostics");
+  }
   return args;
 }
 
@@ -354,6 +377,8 @@ bool value_pending(const clang::PartialTranslationUnit& ptu) {
   return false;
 }
 
+}  // namespace
+
 void reuse_native_rtti(llvm::orc::LLJIT& jit, llvm::Module& module) {
   for (auto& global : module.globals()) {
     const auto name = global.getName();
@@ -380,10 +405,14 @@ void reuse_native_rtti(llvm::orc::LLJIT& jit, llvm::Module& module) {
 }
 
 // The external symbols `module` refers to that the JIT cannot resolve (from
-// earlier inputs, loaded libraries or the process), demangled.
+// earlier inputs, loaded libraries or the process), demangled. A symbol whose
+// definition exists but failed to materialize (an unsupported thread_local, a
+// global too big to allocate) is not undefined: with `failures` its name and
+// the JIT's reason go there instead, otherwise it is listed with the rest.
 std::vector<std::string> missing_symbols(llvm::orc::LLJIT& jit,
                                          const llvm::Module& module,
-                                         const llvm::StringSet<>* staged = nullptr) {
+                                         const llvm::StringSet<>* staged = nullptr,
+                                         std::vector<std::string>* failures = nullptr) {
   std::vector<std::string> missing;
   auto check = [&](const llvm::GlobalValue& gv) {
     if (!gv.isDeclaration() || gv.hasExternalWeakLinkage() || !gv.hasName()) return;
@@ -393,15 +422,46 @@ std::vector<std::string> missing_symbols(llvm::orc::LLJIT& jit,
     if (staged && staged->contains(gv.getName())) return;
     auto addr = lookup_symbol(jit, gv.getName());
     if (addr) return;
-    llvm::consumeError(addr.takeError());
-    missing.push_back(llvm::demangle(gv.getName()));
+    // The JIT lowers thread_local variables to emulated TLS: a definition
+    // from an earlier input is known by its control variable's name.
+    if (gv.isThreadLocal()) {
+      auto control = lookup_symbol(jit, ("__emutls_v." + gv.getName()).str());
+      if (control) {
+        llvm::consumeError(addr.takeError());
+        return;
+      }
+      llvm::consumeError(control.takeError());
+    }
+    const std::string reason = llvm::toString(addr.takeError());
+    std::string name = unversioned_name(llvm::demangle(gv.getName()));
+    if (failures != nullptr && reason.rfind("Symbols not found", 0) != 0)
+      failures->push_back(std::move(name) + ": " +
+                          (reason.rfind("Failed to materialize", 0) == 0
+                               ? "its definition failed to materialize (see the JIT session error)"
+                               : unversioned_name(reason)));
+    else
+      missing.push_back(std::move(name));
   };
   for (const llvm::Function& f : module) check(f);
   for (const llvm::GlobalVariable& g : module.globals()) check(g);
   return missing;
 }
 
-}  // namespace
+// Results the worker finished, keyed by the exact text analysed. They are
+// dropped whenever the editor stops, since the session may change after that.
+struct CppInterpreter::BackgroundState {
+  static constexpr std::size_t kMaxResults = 256;
+  EditorBackground editor;
+  std::mutex mutex;
+  std::map<std::string, SemanticAnalysis> semantic;
+  std::map<std::string, Completions> signatures;
+
+  void clear() {
+    std::lock_guard<std::mutex> lock(mutex);
+    semantic.clear();
+    signatures.clear();
+  }
+};
 
 CppInterpreter::CppInterpreter(std::unique_ptr<clang::Interpreter> interp,
                                llvm::orc::LLJIT& jit,
@@ -409,13 +469,50 @@ CppInterpreter::CppInterpreter(std::unique_ptr<clang::Interpreter> interp,
                                std::unique_ptr<ProjectCompilationDatabase> database)
     : native_exports_(std::make_unique<NativeSymbolExports>()),
       interp_(std::move(interp)), jit_(jit), hooks_(*interp_, jit_), args_(std::move(args)),
-      database_(std::move(database)) {
+      database_(std::move(database)), background_(std::make_unique<BackgroundState>()) {
   assembly_ = AssemblyCatalog::attach(jit_);
   source_reload_ = std::make_unique<SourceReload>(*interp_->getCompilerInstance());
   editor_pch_ = std::make_unique<EditorPchCache>();
+  install_value_runtime();
+}
+
+// The value formatter compiles small helper functions for standard
+// containers into the session; their diagnostics are not the user's.
+void CppInterpreter::install_value_runtime() {
+  values_ = std::make_unique<ValueRuntime>(
+      interp_->getASTContext(), *interp_->getCompilerInstance(),
+      [this](const std::string& source, const std::vector<std::string>& names,
+             std::vector<void*>& addresses) {
+        DiagnosticClientScope diagnostics(interp_->getCompilerInstance()->getDiagnostics(),
+                                          std::make_unique<clang::IgnoringDiagConsumer>(), true);
+        auto parsed = parse_input(*interp_, source);
+        if (!parsed) {
+          llvm::consumeError(parsed.takeError());
+          return false;
+        }
+        if (llvm::Error failure = guarded_execute(*interp_, *parsed)) {
+          llvm::consumeError(std::move(failure));
+          if (llvm::Error undone = undo_input(*interp_, parsed->TUPart)) llvm::consumeError(std::move(undone));
+          return false;
+        }
+        for (const std::string& name : names) {
+          auto address = lookup_symbol(jit_, name);
+          if (!address || !address->getValue()) {
+            if (!address) llvm::consumeError(address.takeError());
+            return false;
+          }
+          addresses.push_back(address->toPtr<void*>());
+        }
+        return true;
+      });
+  if (llvm::Error failure = interp_->ParseAndExecute(values_->prelude()))
+    llvm::consumeError(std::move(failure));
+  else
+    values_->set_ready();
 }
 
 CppInterpreter::~CppInterpreter() {
+  background_->editor.suspend();
   if (prepared_definitions_ && !prepared_definitions_->execution_attempted) {
     std::string ignored;
     cancel_defines(ignored);
@@ -501,6 +598,7 @@ std::unique_ptr<CppInterpreter> CppInterpreter::create(
     return nullptr;
   }
 #endif
+  intercept_process_exit(**jit);
   return std::unique_ptr<CppInterpreter>(
       new CppInterpreter(std::move(*interp), **jit, *flags, std::move(database)));
 }
@@ -550,6 +648,15 @@ bool CppInterpreter::run_raw(const std::string& code, clang::Value& value,
     llvm::errs() << "error: 'return' is only allowed inside a function\n";
     return false;
   }
+  if (has_statement_block_return(code)) {  // silently ignored, so loops never end
+    llvm::errs() << "error: 'return' has no effect in a top-level statement; "
+                    "use break, or put the code in a function\n";
+    return false;
+  }
+  if (const std::string nesting = nesting_depth_error(code); !nesting.empty()) {
+    llvm::errs() << "error: " << nesting << '\n';
+    return false;
+  }
   DefinitionTransaction definitions(*interp_->getCompilerInstance());
   bool source_committed = false;
 #if LLVM_VERSION_MAJOR >= 22
@@ -581,7 +688,9 @@ bool CppInterpreter::run_raw(const std::string& code, clang::Value& value,
   auto capture_scope = llvm::make_scope_exit(
       [&] { capture_semicolon_expressions(*interp_->getCompilerInstance(), false); });
 #endif
-  llvm::Expected<clang::PartialTranslationUnit&> ptu = parse_input(*interp_, code);
+  // Clang crashes on `if (x) y` without the final ';'.
+  llvm::Expected<clang::PartialTranslationUnit&> ptu =
+      parse_input(*interp_, complete_trailing_statement(code));
   if (!ptu) return report(ptu.takeError());
   if (ptu->TheModule) {
     const auto instrumented = hooks_.instrument(*ptu);
@@ -605,24 +714,41 @@ bool CppInterpreter::run_raw(const std::string& code, clang::Value& value,
     // An unresolved symbol would fail in the JIT, and ORC keeps retrying the
     // failed module's initializer on every later input (its platform does not
     // forget initializers of removed modules), so check before executing.
+    std::vector<std::string> failures;
     const std::vector<std::string> missing =
-        missing_symbols(jit_, *ptu->TheModule);
-    if (!missing.empty()) {
+        missing_symbols(jit_, *ptu->TheModule, nullptr, &failures);
+    if (!missing.empty() || !failures.empty()) {
       hooks_.discard(instrumented);
       std::string list;
       for (const std::string& name : missing)
         list += (list.empty() ? "" : ", ") + name;
-      llvm::errs() << "error: undefined symbol"
-                   << (missing.size() > 1 ? "s" : "") << ": " << list << '\n';
-      llvm::errs() << "hint: use %generate-defines "
-                   << (source_input_.empty() ? "<source-or-header>" : "\"" + source_input_ + "\"")
-                   << " --output definitions.repl before adding or including the input\n";
+      if (!missing.empty()) {
+        llvm::errs() << "error: undefined symbol"
+                     << (missing.size() > 1 ? "s" : "") << ": " << list << '\n';
+        llvm::errs() << "hint: use %generate-defines "
+                     << (source_input_.empty() ? "<source-or-header>" : "\"" + source_input_ + "\"")
+                     << " --output definitions.repl before adding or including the input\n";
+      }
+      // Defined, but the JIT could not provide them: the reason is the news.
+      for (const std::string& failure : failures)
+        llvm::errs() << "error: cannot use " << failure << '\n';
       if (llvm::Error u = undo_input(*interp_, ptu->TUPart)) report(std::move(u));
       return false;
     }
-    if (llvm::Error e = interp_->Execute(*ptu)) {
+    GuardOutcome outcome;
+    if (llvm::Error e = guarded_execute(*interp_, *ptu, &outcome)) {
       hooks_.discard(instrumented);
       report(std::move(e));
+      if (outcome.kind == GuardOutcome::Kind::Exception ||
+          outcome.kind == GuardOutcome::Kind::ForeignException) {
+        // Removing a module that an exception was thrown through leaves the
+        // unwinder unable to throw through the next module that needs the C++
+        // personality routine (libgcc and the JIT's EH frame registration), so
+        // it stays, like the effects of a program that ran up to the throw.
+        definitions.commit();
+        source_committed = true;
+        return false;
+      }
       // Drop the input whose code failed to link (e.g. a missing symbol):
       // left in place, every later input retries its initializer and fails.
       if (llvm::Error u = undo_input(*interp_, ptu->TUPart)) report(std::move(u));
@@ -638,21 +764,38 @@ bool CppInterpreter::run_raw(const std::string& code, clang::Value& value,
   // The value waits in the interpreter; ParseAndExecute() hands it to a
   // Value*. An empty input does that without running anything, and Undo()
   // removes the empty input again.
-  if (llvm::Error e = interp_->ParseAndExecute("", &value)) return report(std::move(e));
+  if (llvm::Error e = guarded_call(GuardScope::Execute,
+                                   [&] { return interp_->ParseAndExecute("", &value); }))
+    return report(std::move(e));
   if (llvm::Error e = undo_input(*interp_, nullptr)) report(std::move(e));
   return true;
 }
 
 bool CppInterpreter::execute(const std::string& code) {
-  clang::Value value;
-  if (!run(code, value, options_.print_values)) {
+  auto value = std::make_unique<clang::Value>();
+  values_->reset_capture();
+  values_->set_limits(options_.print_depth, options_.print_elements);
+  if (!run(code, *value, options_.print_values)) {
     return false;
   }
-  if (options_.print_values && value.isValid() && !value.isVoid()) {
-    print_value(value, llvm::outs());
+  // Printing and destroying the value can run user code (an object's
+  // destructor, and printing on LLVM 22). After a fault the value is leaked
+  // rather than destroyed again.
+  const GuardOutcome outcome = run_guarded(GuardScope::Execute, [&] {
+    if (options_.print_values && value->isValid() && !value->isVoid()) {
+      print_value(*value, llvm::outs(), *values_);
+    } else if (options_.print_values) {
+      std::string captured;
+      if (values_->take_capture(captured)) llvm::outs() << captured;
+    }
+    // An object value runs its destructor here, while its code is still loaded.
+    value->clear();
+  });
+  if (outcome.faulted()) {
+    (void)value.release();
+    llvm::errs() << "error: " << outcome.message() << '\n';
+    return false;
   }
-  // An object value runs its destructor here, while its code is still loaded.
-  value.clear();
   return true;
 }
 
@@ -730,6 +873,9 @@ bool CppInterpreter::define_callable(const std::string& signature, const std::st
   if (prepared_instance) {
     callable->function->setTemplateSpecializationKind(clang::TSK_ExplicitSpecialization);
   }
+  // The definition completes a declaration native code may already reference,
+  // so it keeps that declaration's symbol instead of becoming a new version.
+  DefinitionIdentityScope identity(*interp_->getCompilerInstance());
   if (!run_raw(prefix + "__attribute__((used)) " + callable->declaration + " {\n" + body + "\n}\n", value,
                &exports)) {
     discard_failed_callable_definition(*callable->function);
@@ -804,6 +950,9 @@ bool CppInterpreter::define_variable(const std::string& name,
   // Native imports may use even constant members never ODR-used in the REPL.
   // Force their storage to be emitted before looking up its JIT address.
   llvm::SaveAndRestore<bool> staging(preparing_definitions_, true);
+  // The definition completes a declaration native code may already reference,
+  // so it keeps that declaration's symbol instead of becoming a new version.
+  DefinitionIdentityScope identity(*interp_->getCompilerInstance());
   if (!execute("__attribute__((used)) " + variable->declaration + " = " +
                initializer + ";\n")) {
     discard_failed_variable_definition(interp_->getASTContext(), name);
@@ -1051,7 +1200,7 @@ bool CppInterpreter::commit_defines(std::string& error) {
   destination->TheModule = std::move(merged);
   const auto instrumented = hooks_.instrument(*destination);
   prepared.execution_attempted = true;
-  if (auto failure = interp_->Execute(*destination)) {
+  if (auto failure = guarded_execute(*interp_, *destination)) {
     hooks_.discard(instrumented);
     error = "prepared execution failed; restart the session: " + llvm::toString(std::move(failure));
     return false;
@@ -1124,7 +1273,8 @@ bool CppInterpreter::cancel_defines(std::string& error) {
 
 std::optional<std::string> CppInterpreter::symbol_list(
     const std::string& library_regex, const std::string& name_regex,
-    std::string& error, bool include_system, bool undefined_only) {
+    std::string& error, bool include_system, bool undefined_only,
+    std::size_t limit) {
   error.clear();
   std::regex library, name;
   auto compile = [&](const std::string& text, std::regex& regex,
@@ -1140,22 +1290,16 @@ std::optional<std::string> CppInterpreter::symbol_list(
   if (!compile(library_regex, library, "lib") ||
       !compile(name_regex, name, "name"))
     return std::nullopt;
-  std::vector<LoadedSymbol> symbols;
-  if (undefined_only)
+  SymbolNames names;
+  if (undefined_only) {
+    std::vector<LoadedSymbol> symbols;
     native_undefined_symbols(library, name, symbols, include_system);
-  else
-    native_loaded_symbols(library, name, symbols, include_system);
+    for (const auto& symbol : symbols) names.add(symbol.name);
+  } else {
+    native_symbol_names(library, name_regex, include_system, names);
+  }
   const auto declarations =
       runtime_symbol_declarations(interp_->getASTContext());
-  std::map<std::string, std::string> kinds;
-  for (const auto& decl : declarations) kinds.emplace(decl.mangled, decl.kind);
-  for (auto& symbol : symbols) {
-    const auto mangled = symbol.mangled.rfind("__Z", 0) == 0
-                             ? symbol.mangled.substr(1)
-                             : symbol.mangled;
-    if (const auto kind = kinds.find(mangled); kind != kinds.end())
-      symbol.kind = kind->second;
-  }
   if (std::regex_search(std::string("<session>"), library)) {
     for (const auto& decl : declarations) {
       if (decl.defined == undefined_only) continue;
@@ -1165,7 +1309,7 @@ std::optional<std::string> CppInterpreter::symbol_list(
       if (undefined_only) {
         if (address && address->getValue()) continue;
         if (!address) llvm::consumeError(address.takeError());
-        symbols.push_back({"<session>", decl.kind, readable, decl.mangled});
+        names.add(readable);
         continue;
       }
       if (!address) {
@@ -1174,23 +1318,33 @@ std::optional<std::string> CppInterpreter::symbol_list(
       }
       Dl_info info{};
       if (dladdr(address->toPtr<void*>(), &info) && info.dli_fbase) continue;
-      symbols.push_back({"<session>", decl.kind, readable, decl.mangled});
+      names.add(readable);
     }
   }
-  auto result = format_loaded_symbols(std::move(symbols));
-  return result;
+  return format_symbol_names(std::move(names.names), limit);
 }
 
 std::optional<std::string> CppInterpreter::evaluate(const std::string& code) {
-  clang::Value value;
-  if (!run(code, value)) return std::nullopt;
+  auto value = std::make_unique<clang::Value>();
+  values_->reset_capture();
+  values_->set_limits(options_.print_depth, options_.print_elements);
+  if (!run(code, *value)) return std::nullopt;
   std::string printed;
-  if (value.hasValue()) {
-    llvm::raw_string_ostream os(printed);
-    print_value(value, os);
+  const GuardOutcome outcome = run_guarded(GuardScope::Execute, [&] {
+    if (value->hasValue()) {
+      llvm::raw_string_ostream os(printed);
+      print_value(*value, os, *values_);
+    } else {
+      values_->take_capture(printed);
+    }
+    // An object value runs its destructor here, while its code is still loaded.
+    value->clear();
+  });
+  if (outcome.faulted()) {
+    (void)value.release();
+    llvm::errs() << "error: " << outcome.message() << '\n';
+    return std::nullopt;
   }
-  // An object value runs its destructor here, while its code is still loaded.
-  value.clear();
   return printed;
 }
 
@@ -1236,11 +1390,16 @@ std::string CppInterpreter::editor_pch_status() const {
   return editor_pch_->status();
 }
 
+std::size_t CppInterpreter::editor_pch_validation_reads() const {
+  return editor_pch_->validation_reads();
+}
+
 EditorAnalysis CppInterpreter::analyze_editor_input(const std::string& code,
                                                     bool completion,
                                                     bool signatures_only,
                                                     CompletionMode mode) {
-  if (code.empty() || code.size() > 65536) return {};
+  // Deeply nested input overflows the parser stack, here as much as when run.
+  if (code.empty() || code.size() > 65536 || !nesting_depth_error(code).empty()) return {};
   auto compiler = make_compiler(args_, false);
   if (!compiler) {
     llvm::consumeError(compiler.takeError());
@@ -1284,17 +1443,39 @@ EditorAnalysis CppInterpreter::analyze_editor_input(const std::string& code,
                          editor_identifiers_);
 }
 
+int CppInterpreter::language_standard() const {
+  const auto& language = interp_->getCompilerInstance()->getLangOpts();
+  if (language.CPlusPlus26) return 26;
+  if (language.CPlusPlus23) return 23;
+  if (language.CPlusPlus20) return 20;
+  if (language.CPlusPlus17) return 17;
+  if (language.CPlusPlus14) return 14;
+  return language.CPlusPlus11 ? 11 : 98;
+}
+
 std::vector<SemanticToken> CppInterpreter::semantic_tokens(const std::string& code) {
+  return semantic_analysis(code).tokens;
+}
+
+CppInterpreter::SemanticAnalysis CppInterpreter::semantic_analysis(const std::string& code) {
+  const auto exclusive = background_->editor.exclusive();
+  return *analyze_semantics(code);
+}
+
+std::optional<CppInterpreter::SemanticAnalysis> CppInterpreter::analyze_semantics(
+    const std::string& code) {
   const auto* context = interp_->getASTContext().getTranslationUnitDecl();
   if (semantic_context_ == context && semantic_code_ == code && semantic_args_ == args_) {
-    return semantic_cache_;
+    return SemanticAnalysis{semantic_cache_, semantic_diagnostics_};
   }
   auto result = analyze_editor_input(code, false);
+  if (result.cancelled) return std::nullopt;
   semantic_context_ = context;
   semantic_code_ = code;
   semantic_args_ = args_;
   semantic_cache_ = std::move(result.tokens);
-  return semantic_cache_;
+  semantic_diagnostics_ = std::move(result.diagnostics);
+  return SemanticAnalysis{semantic_cache_, semantic_diagnostics_};
 }
 
 CppInterpreter::Completions CppInterpreter::complete(const std::string& code) {
@@ -1334,6 +1515,18 @@ CppInterpreter::Completions CppInterpreter::signatures(const std::string& code) 
 CppInterpreter::Completions CppInterpreter::complete_editor(const std::string& code,
                                                           bool signatures_only,
                                                           CompletionMode mode) {
+  if (signatures_only && mode == CompletionMode::Code) {
+    // The worker may have answered this already.
+    std::lock_guard<std::mutex> lock(background_->mutex);
+    const auto found = background_->signatures.find(code);
+    if (found != background_->signatures.end()) return found->second;
+  }
+  const auto exclusive = background_->editor.exclusive();
+  return *complete_editor_now(code, signatures_only, mode);
+}
+
+std::optional<CppInterpreter::Completions> CppInterpreter::complete_editor_now(
+    const std::string& code, bool signatures_only, CompletionMode mode) {
   const auto* context = interp_->getASTContext().getTranslationUnitDecl();
   if (completion_context_ == context && completion_code_ == code && completion_args_ == args_ &&
       completion_mode_ == mode &&
@@ -1343,6 +1536,7 @@ CppInterpreter::Completions CppInterpreter::complete_editor(const std::string& c
   Completions out;
   out.prefix = std::string(trailing_identifier(code));
   auto analysis = analyze_editor_input(code, true, signatures_only, mode);
+  if (analysis.cancelled) return std::nullopt;
   if (analysis.completion_prefix) {
     out.prefix = std::move(*analysis.completion_prefix);
   }
@@ -1362,6 +1556,65 @@ CppInterpreter::Completions CppInterpreter::complete_editor(const std::string& c
   completion_mode_ = mode;
   completion_cache_ = out;
   return out;
+}
+
+void CppInterpreter::set_background_notify(std::function<void()> notify) {
+  background_->editor.set_notify(std::move(notify));
+}
+
+void CppInterpreter::begin_background_editing() {
+  background_->clear();
+  background_->editor.resume();
+}
+
+void CppInterpreter::end_background_editing() {
+  background_->editor.suspend();
+  background_->clear();
+}
+
+void CppInterpreter::cancel_background_editing() { background_->editor.cancel(); }
+
+std::optional<CppInterpreter::SemanticAnalysis> CppInterpreter::background_semantic_analysis(
+    const std::string& code) {
+  // Outside the line editor nothing runs in the background: answer directly.
+  if (!background_->editor.active()) return semantic_analysis(code);
+  {
+    std::lock_guard<std::mutex> lock(background_->mutex);
+    const auto found = background_->semantic.find(code);
+    if (found != background_->semantic.end()) return found->second;
+  }
+  background_->editor.submit("semantic", [this, code](const std::atomic<bool>& cancel) {
+    EditorCancelScope scope(cancel);
+    auto result = analyze_semantics(code);
+    if (!result || cancel.load()) return false;
+    std::lock_guard<std::mutex> lock(background_->mutex);
+    if (background_->semantic.size() >= BackgroundState::kMaxResults) background_->semantic.clear();
+    background_->semantic[code] = std::move(*result);
+    return true;
+  });
+  return std::nullopt;
+}
+
+std::optional<CppInterpreter::Completions> CppInterpreter::background_signatures(
+    const std::string& prefix) {
+  if (!background_->editor.active()) return complete_editor(prefix, true);
+  {
+    std::lock_guard<std::mutex> lock(background_->mutex);
+    const auto found = background_->signatures.find(prefix);
+    if (found != background_->signatures.end()) return found->second;
+  }
+  background_->editor.submit("signatures:" + prefix, [this, prefix](const std::atomic<bool>& cancel) {
+    EditorCancelScope scope(cancel);
+    auto result = complete_editor_now(prefix, true);
+    if (!result || cancel.load()) return false;
+    std::lock_guard<std::mutex> lock(background_->mutex);
+    if (background_->signatures.size() >= BackgroundState::kMaxResults) {
+      background_->signatures.clear();
+    }
+    background_->signatures[prefix] = std::move(*result);
+    return true;
+  });
+  return std::nullopt;
 }
 
 CppInterpreter::AddResult CppInterpreter::add_source(const std::string& path) {
@@ -1485,8 +1738,8 @@ bool CppInterpreter::with_compile_options(const SourceCompileOptions& options,
   bool result = false;
   {
     auto& diagnostics = interp_->getCompilerInstance()->getDiagnostics();
-    SourceSetupDiagnostics setup(*diagnostics.getClient(),
-        source ? source_input_ : std::string(), scope.includes().size());
+    SourceSetupDiagnostics setup(*diagnostics.getClient(), source_input_,
+                                 scope.includes().size());
     DiagnosticClientScope client(diagnostics, setup);
     result = included && action(source ? scope.includes() : std::string());
     if (!result && setup.failed)
@@ -1695,7 +1948,9 @@ std::optional<std::string> CppInterpreter::symbol_type(const std::string& name,
                                                       std::string& error) {
   error.clear();
   std::string output;
-  for (const auto& symbol : describe_symbols(interp_->getASTContext(), name)) {
+  for (const auto& symbol : describe_symbols(
+           interp_->getASTContext(), name,
+           &interp_->getCompilerInstance()->getSema())) {
     if (!symbol.type_summary.empty()) output += symbol.type_summary + '\n';
   }
   if (output.empty()) {
@@ -1719,7 +1974,8 @@ std::optional<std::string> CppInterpreter::symbol_info(const std::string& name,
     out << "0x" << std::hex << address->getValue();
     return out.str();
   };
-  auto symbols = describe_symbols(interp_->getASTContext(), name);
+  auto symbols = describe_symbols(interp_->getASTContext(), name,
+                                  &interp_->getCompilerInstance()->getSema());
   // Known session definitions and type-only declarations need no process-wide
   // import scan. Externals and names without an AST declaration still do.
   bool inspect_native = symbols.empty();

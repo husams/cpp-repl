@@ -26,6 +26,7 @@ foreach(_cpp_repl_env IN ITEMS
     COMPILER_PATH GCC_EXEC_PREFIX CLANG_CONFIG_FILE_USER_DIR
     CLANG_CONFIG_FILE_SYSTEM_DIR SDKROOT DEVELOPER_DIR TOOLCHAINS
     NO_COLOR CLICOLOR CLICOLOR_FORCE FORCE_COLOR
+    XDG_STATE_HOME CPP_REPL_HISTORY_SIZE
     LD_LIBRARY_PATH LD_PRELOAD
     DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH DYLD_FALLBACK_LIBRARY_PATH
     DYLD_INSERT_LIBRARIES DYLD_ROOT_PATH DYLD_SHARED_CACHE_DIR
@@ -53,7 +54,11 @@ function(cpp_repl_isolate_discovered_tests)
   foreach(_cpp_repl_target IN ITEMS
       cpp_lexer_test commands_test library_dependency_test
       iterative_development_test cpp_interpreter_test record_members_test
-      compilation_database_test definition_generation_test)
+      compilation_database_test definition_generation_test
+      session_state_test session_control_test
+      language_compat_test defects_test value_format_test highlight_test
+      execution_guard_test input_preparation_test isolated_run_test
+      keyword_table_test editor_worker_test)
     set(_cpp_repl_discovered_tests "${${_cpp_repl_target}_TESTS}")
     if(_cpp_repl_discovered_tests)
       set_tests_properties(${_cpp_repl_discovered_tests} PROPERTIES

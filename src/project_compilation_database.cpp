@@ -1,6 +1,8 @@
 #include "project_compilation_database.hpp"
 
+#include <algorithm>
 #include <filesystem>
+#include <unordered_map>
 
 #include "clang/Driver/Types.h"
 #include "clang/Tooling/ArgumentsAdjusters.h"
@@ -46,6 +48,20 @@ bool cpp_command(const clang::tooling::CompileCommand& command) {
 struct ProjectCompilationDatabase::Impl {
   std::string path;
   std::vector<clang::tooling::CompileCommand> commands;
+  // Built once after loading, so a lookup does not re-normalize every entry.
+  // Filenames are already normalized; the first entry wins for a repeated file.
+  std::unordered_map<std::string, std::size_t> by_file;
+  std::unordered_map<std::string, std::vector<std::size_t>> cpp_by_directory;
+
+  void index() {
+    by_file.clear();
+    cpp_by_directory.clear();
+    for (std::size_t i = 0; i < commands.size(); ++i) {
+      by_file.emplace(commands[i].Filename, i);
+      if (cpp_command(commands[i]))
+        cpp_by_directory[fs::path(commands[i].Filename).parent_path().string()].push_back(i);
+    }
+  }
 };
 
 ProjectCompilationDatabase::ProjectCompilationDatabase()
@@ -89,6 +105,7 @@ std::unique_ptr<ProjectCompilationDatabase> ProjectCompilationDatabase::load(
         if (source.is_relative()) source = fs::path(command.Directory) / source;
         command.Filename = normalized(source).string();
       }
+      result->impl_->index();
       return result;
     }
     const auto parent = directory.parent_path();
@@ -102,20 +119,21 @@ std::optional<SourceCompileOptions> ProjectCompilationDatabase::options_for(
     const std::string& file) const {
   const auto target = normalized(file);
   const clang::tooling::CompileCommand* chosen = nullptr;
-  for (const auto& command : impl_->commands) {
-    if (normalized(command.Filename) == target) {
-      chosen = &command;
-      break;
+  if (const auto exact = impl_->by_file.find(target.string()); exact != impl_->by_file.end()) {
+    chosen = &impl_->commands[exact->second];
+  } else if (const auto directory = impl_->cpp_by_directory.find(target.parent_path().string());
+             directory != impl_->cpp_by_directory.end()) {
+    // No entry for the file itself: borrow the flags of a C++ entry beside it,
+    // preferring the one with the same stem, then the first by name.
+    for (const auto index : directory->second) {
+      const auto& command = impl_->commands[index];
+      const bool same_stem = fs::path(command.Filename).stem() == target.stem();
+      const bool chosen_stem =
+          chosen && fs::path(chosen->Filename).stem() == target.stem();
+      if (!chosen || (same_stem && !chosen_stem) ||
+          (same_stem == chosen_stem && command.Filename < chosen->Filename))
+        chosen = &command;
     }
-    if (fs::path(command.Filename).parent_path() != target.parent_path() ||
-        !cpp_command(command))
-      continue;
-    const bool same_stem = fs::path(command.Filename).stem() == target.stem();
-    const bool chosen_stem =
-        chosen && fs::path(chosen->Filename).stem() == target.stem();
-    if (!chosen || (same_stem && !chosen_stem) ||
-        (same_stem == chosen_stem && command.Filename < chosen->Filename))
-      chosen = &command;
   }
   if (!chosen) return std::nullopt;
   auto command =
@@ -163,6 +181,24 @@ std::optional<SourceCompileOptions> ProjectCompilationDatabase::options_for(
 
 const std::string& ProjectCompilationDatabase::path() const {
   return impl_->path;
+}
+
+std::vector<std::string> ProjectCompilationDatabase::files_under(
+    const std::string& directory) const {
+  std::vector<std::string> files;
+  const fs::path root = directory.empty() ? fs::path() : normalized(directory);
+  for (const auto& command : impl_->commands) {
+    if (!cpp_command(command)) continue;
+    const fs::path file = command.Filename;
+    if (!directory.empty()) {
+      const auto relative = file.lexically_relative(root);
+      if (relative.empty() || *relative.begin() == "..") continue;
+    }
+    files.push_back(file.string());
+  }
+  std::sort(files.begin(), files.end());
+  files.erase(std::unique(files.begin(), files.end()), files.end());
+  return files;
 }
 
 std::optional<std::vector<std::string>> normalize_compile_flags(

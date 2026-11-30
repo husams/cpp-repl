@@ -18,6 +18,7 @@
 #include "clang/Basic/SourceManager.h"
 #include "cpp_lexer.hpp"
 #include "definition_shadowing.hpp"
+#include "exception_spec.hpp"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/Demangle/Demangle.h"
 #include "llvm/Support/raw_ostream.h"
@@ -166,7 +167,7 @@ std::string parameter_spelling(clang::ASTContext& context, clang::QualType type,
 }
 
 bool matches_ast_signature(clang::ASTContext& context, const clang::FunctionDecl& function,
-                           const std::vector<std::string>& query) {
+                           const std::vector<std::string>& query, clang::Sema* sema) {
   auto consume = [&](const std::string& text, std::size_t& position) {
     const auto tokens = signature_tokens(unversioned_name(text));
     if (tokens.size() > query.size() - position ||
@@ -233,16 +234,15 @@ bool matches_ast_signature(clang::ASTContext& context, const clang::FunctionDecl
   if (position == query.size()) {
     return true;
   }
-  const auto* prototype = function.getType()->getAs<clang::FunctionProtoType>();
-  return prototype && prototype->isNothrow() && consume("noexcept", position) &&
+  return is_nothrow(sema, function) && consume("noexcept", position) &&
          position == query.size();
 }
 
 bool matches_signature(clang::ASTContext& context, const clang::FunctionDecl& function,
-                       const std::vector<std::string>& query) {
+                       const std::vector<std::string>& query, clang::Sema* sema) {
   // Compare AST type spellings, not a parsed expression: inspection must not
   // execute a call, add helper declarations, or perturb incremental lookup.
-  if (matches_ast_signature(context, function, query)) {
+  if (matches_ast_signature(context, function, query, sema)) {
     return true;
   }
   // Retain native demangled forms, including cv spellings inside pointer types.
@@ -250,7 +250,8 @@ bool matches_signature(clang::ASTContext& context, const clang::FunctionDecl& fu
   return !mangled.empty() && signature_tokens(unversioned_name(llvm::demangle(mangled))) == query;
 }
 
-SymbolDescription describe(clang::ASTContext& context, const clang::NamedDecl* decl) {
+SymbolDescription describe(clang::ASTContext& context, const clang::NamedDecl* decl,
+                           clang::Sema* sema) {
   decl = definition(decl);
   SymbolDescription result;
   result.name = unversioned_name(decl->getQualifiedNameAsString());
@@ -284,9 +285,7 @@ SymbolDescription describe(clang::ASTContext& context, const clang::NamedDecl* d
       if (method->getRefQualifier() == clang::RQ_LValue) result.type_summary += " &";
       if (method->getRefQualifier() == clang::RQ_RValue) result.type_summary += " &&";
     }
-    if (const auto* prototype = type->getAs<clang::FunctionProtoType>();
-        prototype && prototype->isNothrow())
-      result.type_summary += " noexcept";
+    if (is_nothrow(sema, *function)) result.type_summary += " noexcept";
     result.type_summary += " -> " + function->getReturnType().getAsString(policy);
     llvm::raw_string_ostream stream(declaration);
     function->print(stream, policy);
@@ -453,11 +452,12 @@ void discard_failed_callable_definition(clang::FunctionDecl& function) {
   }
 }
 
-std::vector<SymbolDescription> describe_symbols(clang::ASTContext& context,
-                                                std::string_view query) {
+std::vector<const clang::NamedDecl*> find_declarations(clang::ASTContext& context,
+                                                       std::string_view query,
+                                                       clang::Sema* sema) {
   if (query.substr(0, 2) == "::") query.remove_prefix(2);
   const auto all = declarations(context);
-  std::vector<SymbolDescription> result;
+  std::vector<const clang::NamedDecl*> result;
   std::set<const clang::Decl*> seen;
   const bool mangled_query =
       query.substr(0, 2) == "_Z" || query.substr(0, 3) == "__Z";
@@ -469,7 +469,7 @@ std::vector<SymbolDescription> describe_symbols(clang::ASTContext& context,
     bool match = name == query;
     if (!match && signature_query && query.substr(0, name.size()) == name) {
       if (const auto* function = llvm::dyn_cast<clang::FunctionDecl>(decl)) {
-        match = matches_signature(context, *function, signature);
+        match = matches_signature(context, *function, signature, sema);
       }
     }
     if (!match && mangled_query) {
@@ -480,9 +480,22 @@ std::vector<SymbolDescription> describe_symbols(clang::ASTContext& context,
 #endif
                                  );
     }
-    if (match && seen.insert(decl->getCanonicalDecl()).second)
-      result.push_back(describe(context, decl));
+    if (match && seen.insert(decl->getCanonicalDecl()).second) result.push_back(decl);
   }
+  return result;
+}
+
+SymbolDescription describe_declaration(clang::ASTContext& context, const clang::NamedDecl* decl,
+                                       clang::Sema* sema) {
+  return describe(context, decl, sema);
+}
+
+std::vector<SymbolDescription> describe_symbols(clang::ASTContext& context,
+                                                std::string_view query,
+                                                clang::Sema* sema) {
+  std::vector<SymbolDescription> result;
+  for (const auto* decl : find_declarations(context, query, sema))
+    result.push_back(describe(context, decl, sema));
   std::sort(result.begin(), result.end(),
             [](const auto& a, const auto& b) { return a.fields < b.fields; });
   return result;

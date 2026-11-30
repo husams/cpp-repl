@@ -17,8 +17,10 @@
 #include "clang/Lex/HeaderSearchOptions.h"
 #include "clang/Lex/Preprocessor.h"
 #include "clang/Lex/PreprocessorOptions.h"
+#include "keyword_table.hpp"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "language_compat.hpp"
 
 namespace example {
 namespace {
@@ -30,26 +32,6 @@ std::string absolute_path(const std::string& name,
                                   .lexically_normal()
                                   .string()
                             : name;
-}
-
-// Only keyword properties change; existing IdentifierInfo objects carry the
-// session's macro chains and declaration bindings and must keep their identity.
-void set_keywords(clang::IdentifierTable& table,
-                  const clang::LangOptions& language) {
-  clang::IdentifierTable desired(language);
-  std::vector<std::string> names;
-  for (const auto& entry : table) names.push_back(entry.getKey().str());
-  for (const auto& entry : desired) names.push_back(entry.getKey().str());
-  for (const auto& name : names) {
-    const auto& from = desired.get(name);
-    // Clang deliberately turns some builtin-trait keywords into identifiers
-    // for libstdc++ compatibility. Keep that parser decision across scopes.
-    if (table.get(name).hasRevertedTokenIDToIdentifier()) continue;
-    auto& to = table.get(name, from.getTokenID());
-    to.setIsExtensionToken(from.isExtensionToken());
-    to.setIsFutureCompatKeyword(from.isFutureCompatKeyword());
-    to.setIsCPlusPlusOperatorKeyword(from.isCPlusPlusOperatorKeyword());
-  }
 }
 
 using Definitions = std::map<std::string, std::string>;
@@ -118,9 +100,10 @@ struct SourceCompileScope::Impl {
 
   ~Impl() {
     if (!applied) return;
+    const clang::LangOptions configured = session.getLangOpts();
     session.getLangOpts() = language;
     session.getHeaderSearchOpts() = headers;
-    set_keywords(session.getPreprocessor().getIdentifierTable(), language);
+    change_keywords(session.getPreprocessor().getIdentifierTable(), configured, language);
     apply_headers();
   }
 };
@@ -142,12 +125,20 @@ SourceCompileScope::SourceCompileScope(clang::CompilerInstance& session,
       configured.getTarget().getABI() != session.getTarget().getABI() ||
       llvm::StringRef(configured.getTarget().getDataLayoutString()) !=
           session.getTarget().getDataLayoutString()) {
+    // The triples can match while the ABI differs, e.g. with -mavx2 or
+    // -march=native on x86; name the ABI so the message is not self-contradicting.
+    const auto describe = [](clang::CompilerInstance& ci) {
+      const std::string abi = ci.getTarget().getABI().str();
+      return ci.getTarget().getTriple().str() + (abi.empty() ? "" : ", ABI " + abi);
+    };
     state.error =
         "compile command targets a different ABI than the running REPL (" +
-        configured.getTarget().getTriple().str() + " vs " +
-        session.getTarget().getTriple().str() + ")";
+        describe(configured) + " vs " + describe(session) + ")";
     return;
   }
+  state.error =
+      live_language_conflict(session.getLangOpts(), configured.getLangOpts());
+  if (!state.error.empty()) return;
   auto& pp_options = configured.getPreprocessorOpts();
   // Later -D/-U flags override earlier layers. Keep only the final directive
   // for each macro when validating the disposable frontend.
@@ -287,8 +278,8 @@ SourceCompileScope::SourceCompileScope(clang::CompilerInstance& session,
   if (!changed.empty()) state.prelude += "#pragma clang diagnostic pop\n";
   session.getLangOpts() = configured.getLangOpts();
   session.getHeaderSearchOpts() = search;
-  set_keywords(session.getPreprocessor().getIdentifierTable(),
-               session.getLangOpts());
+  change_keywords(session.getPreprocessor().getIdentifierTable(), state.language,
+                  session.getLangOpts());
   state.applied = true;
   state.apply_headers();
 }

@@ -65,7 +65,7 @@ with tempfile.TemporaryDirectory() as cwd:
           "error:" in plain(out["bad_value"]) and "print_values = true" in plain(out["unchanged_query"]))
     check("unknown options report a REPL error",
           "unknown option" in plain(out["unknown"]) and "Parsing failed" not in plain(out["unknown"]))
-    saved = (Path(cwd) / ".replxx_history").read_text()
+    saved = (Path(cwd) / ".local/state/cpp-repl/history").read_text()
     check("history stores no display decorations", "<placeholder>" not in saved and "a:" not in saved)
     check("session exits normally", status == 0)
     if helpers["failures"]:

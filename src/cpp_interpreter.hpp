@@ -5,8 +5,10 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "block_add.hpp"
 #include "cpp_inspect.hpp"
 #include "editor_analysis.hpp"
 #include "function_hooks.hpp"
@@ -25,6 +27,8 @@ class NativeSymbolExports;
 class SourceReload;
 class EditorPchCache;
 class AssemblyCatalog;
+class ValueRuntime;
+class SourceBatch;
 struct PreparedDefinitions;
 struct SourceCompileOptions;
 
@@ -85,11 +89,38 @@ class CppInterpreter {
   // Signature metadata without enumerating the entire external symbol table.
   Completions signatures(const std::string& code);
   std::vector<SemanticToken> semantic_tokens(const std::string& code);
+  // The C++ standard of the session's compiler (11, 14, 17, 20, 23, 26), which
+  // decides which words the editor colours as keywords.
+  int language_standard() const;
+
+  // Tokens plus the errors in `code` that are not just unfinished input.
+  struct SemanticAnalysis {
+    std::vector<SemanticToken> tokens;
+    std::vector<EditorDiagnostic> diagnostics;
+  };
+  SemanticAnalysis semantic_analysis(const std::string& code);
+
+  // Background analysis for the line editor. Between begin_background_editing()
+  // and end_background_editing() a worker thread may read the session, so the
+  // caller must not execute input in that window. The calls below never wait
+  // for analysis: they return a finished result, or nullopt after queueing the
+  // request, and `notify` runs on the worker once new results are ready. The
+  // synchronous calls above and complete()/signatures() stop the worker first,
+  // so they are safe to use in the same window.
+  void set_background_notify(std::function<void()> notify);
+  void begin_background_editing();
+  void end_background_editing();
+  // A key arrived: queued requests are dropped and the running one is abandoned.
+  void cancel_background_editing();
+  std::optional<SemanticAnalysis> background_semantic_analysis(const std::string& code);
+  std::optional<Completions> background_signatures(const std::string& prefix);
   // Prepare the startup-header cache before accepting interactive input.
   void prepare_editor();
   // Cache diagnostics; the path is empty when the editor uses session imports.
   std::string editor_pch_path() const;
   std::string editor_pch_status() const;
+  // Files read and hashed to validate the cached PCH at startup (for tests).
+  std::size_t editor_pch_validation_reads() const;
 
   // Parses and runs a C++ source file in the session as if it were
   // #included, so diagnostics point into the file and its own #include "..."
@@ -103,6 +134,12 @@ class CppInterpreter {
   };
   AddResult add_source(const std::string& path);
   AddResult reload_source(const std::string& path);
+  // Block add: expands directories, globs and --from-db into C++ files, parses
+  // all of them before running any, resolves symbols across the batch, then
+  // adds them together. A failure rolls the whole batch back unless
+  // options.keep_going is set. See block_add.hpp and README (%add).
+  BlockAddReport add_source_block(const std::vector<std::string>& operands,
+                                  const BlockAddOptions& options);
   const std::vector<std::string>& sources() const { return sources_; }
   const std::string& compilation_database_path() const;
   // Empty file selects global flags. File append inherits database/global
@@ -133,6 +170,12 @@ class CppInterpreter {
   // Disassemble emitted function bodies without calling them; names may select
   // multiple overloads, while typed signatures and mangled names select one.
   std::optional<std::string> symbol_assembly(const std::string& name, std::string& error);
+  // LLVM IR of a function definition as Clang generates it, and the AST dump
+  // of a declaration. Names select as for symbol_assembly; neither calls or
+  // changes anything. The AST dump uses ANSI colours only if `colors`.
+  std::optional<std::string> symbol_ir(const std::string& name, std::string& error);
+  std::optional<std::string> symbol_ast(const std::string& name, std::string& error,
+                                        bool colors = false);
   std::vector<std::string> symbol_names();
   // Define missing storage and publish it to the native loader before %lib.
   // Existing session/library definitions are never replaced.
@@ -149,11 +192,13 @@ class CppInterpreter {
   bool definitions_pending() const { return prepared_definitions_ != nullptr; }
   // Defined native exports and emitted session functions/globals. Regex filters
   // search full library paths (or <session>) and demangled qualified names.
-  // System libraries are hidden unless include_system is true.
+  // System libraries are hidden unless include_system is true. A nonzero limit
+  // lists only that many names and says how many were left out.
   std::optional<std::string> symbol_list(const std::string& library_regex,
                                        const std::string& name_regex, std::string& error,
                                        bool include_system = false,
-                                       bool undefined_only = false);
+                                       bool undefined_only = false,
+                                       std::size_t limit = 0);
 
   // Makes the symbols of a shared library (already dlopen-ed or not) visible
   // to JIT-ed code. Returns an error message, or "" on success.
@@ -162,10 +207,25 @@ class CppInterpreter {
   // "LLVM <version>" of the linked Clang.
   static std::string version();
 
+  // Session control (cpp_interpreter_session.cpp). input_count() counts the
+  // interpreter's inputs and latest_input() identifies the newest one. %undo
+  // removes inputs, given by the latest_input() taken after each (oldest
+  // first), only when they merely declared things: statements, redefinitions,
+  // initializers that run code, destructors that run at exit and active hooks
+  // are refused with `error`, because their effects cannot be taken back.
+  // variable_list() gives (type, name) of the variables that user code
+  // defined, sorted by name.
+  std::size_t input_count();
+  const void* latest_input();
+  bool undo_inputs(const std::vector<const void*>& units, std::string& error);
+  std::vector<std::pair<std::string, std::string>> variable_list();
+
  private:
+  friend class SourceBatch;
   CppInterpreter(std::unique_ptr<clang::Interpreter> interp, llvm::orc::LLJIT& jit,
                  std::vector<std::string> args,
                  std::unique_ptr<ProjectCompilationDatabase> database);
+  void install_value_runtime();
   bool run(const std::string& code, clang::Value& value, bool capture_semicolon_expression = false);
   bool run_raw(const std::string& code, clang::Value& value,
                std::vector<std::string>* abi_exports = nullptr,
@@ -182,6 +242,11 @@ class CppInterpreter {
   EditorAnalysis analyze_editor_input(const std::string& code, bool completion,
                                       bool signatures_only = false,
                                       CompletionMode mode = CompletionMode::Code);
+  // The synchronous editor requests without the worker handshake; the worker
+  // itself uses these. nullopt: cancelled before the result was complete.
+  std::optional<SemanticAnalysis> analyze_semantics(const std::string& code);
+  std::optional<Completions> complete_editor_now(const std::string& code, bool signatures_only,
+                                                 CompletionMode mode = CompletionMode::Code);
 
   struct FileCompileOptions {
     bool replace_database = false;
@@ -199,6 +264,7 @@ class CppInterpreter {
   std::unique_ptr<SourceReload> source_reload_;
   std::unique_ptr<EditorPchCache> editor_pch_;
   std::unique_ptr<clang::Interpreter> interp_;
+  std::unique_ptr<ValueRuntime> values_;
   std::unique_ptr<PreparedDefinitions> prepared_definitions_;
   bool preparing_definitions_ = false;
   std::function<bool(clang::PartialTranslationUnit&)> check_generated_default_;
@@ -224,6 +290,7 @@ class CppInterpreter {
   std::string semantic_code_;
   std::vector<std::string> semantic_args_;
   std::vector<SemanticToken> semantic_cache_;
+  std::vector<EditorDiagnostic> semantic_diagnostics_;
   const void* completion_context_ = nullptr;
   std::string completion_code_;
   std::vector<std::string> completion_args_;
@@ -232,6 +299,9 @@ class CppInterpreter {
   CompletionMode completion_mode_ = CompletionMode::Code;
   const void* editor_identifiers_context_ = nullptr;
   std::vector<std::string> editor_identifiers_;
+  // Declared last: the worker must stop before anything it reads goes away.
+  struct BackgroundState;
+  std::unique_ptr<BackgroundState> background_;
 };
 
 }  // namespace example

@@ -27,6 +27,9 @@ class ProjectCompilationDatabase {
   std::optional<SourceCompileOptions> options_for(
       const std::string& file) const;
   const std::string& path() const;
+  // C++ translation units the database lists, inside `directory` (all of them
+  // when it is empty); each file once, as a normalized absolute path.
+  std::vector<std::string> files_under(const std::string& directory) const;
 
  private:
   struct Impl;

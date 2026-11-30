@@ -1,10 +1,13 @@
 #include "library_dependencies.hpp"
 
+#include <string>
+
 #include "llvm/Object/ELFObjectFile.h"
 #include "llvm/Object/MachO.h"
 #include "llvm/Object/MachOUniversal.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
 
@@ -90,7 +93,50 @@ void inspect(const llvm::object::ObjectFile& object, LibraryBinaryInfo& result) 
   }
 }
 
+template <typename ELFT>
+std::string elf_load_problem(llvm::StringRef contents) {
+  auto file = llvm::object::ELFFile<ELFT>::create(contents);
+  if (!file) {
+    return "truncated ELF header: " + llvm::toString(file.takeError());
+  }
+  auto headers = file->program_headers();
+  if (!headers) {
+    return "truncated ELF program headers: " + llvm::toString(headers.takeError());
+  }
+  for (const auto& header : *headers) {
+    if (header.p_type == llvm::ELF::PT_LOAD &&
+        (header.p_offset > contents.size() ||
+         header.p_filesz > contents.size() - header.p_offset)) {
+      return "truncated ELF file: a loadable segment ends at byte " +
+             std::to_string(static_cast<unsigned long long>(header.p_offset) + header.p_filesz) +
+             " but the file has " + std::to_string(contents.size());
+    }
+  }
+  return {};
+}
+
 } // namespace
+
+std::string library_load_problem(const std::string& path) {
+  auto buffer = llvm::MemoryBuffer::getFile(path, false, false);
+  if (!buffer) {
+    return {};  // dlopen reports unreadable files itself
+  }
+  const auto contents = (*buffer)->getBuffer();
+  if (!contents.starts_with("\x7f" "ELF")) {
+    return {};
+  }
+  const auto [elf_class, elf_data] = llvm::object::getElfArchType(contents);
+  if (elf_class == llvm::ELF::ELFCLASS64) {
+    return elf_data == llvm::ELF::ELFDATA2LSB ? elf_load_problem<llvm::object::ELF64LE>(contents)
+                                              : elf_load_problem<llvm::object::ELF64BE>(contents);
+  }
+  if (elf_class == llvm::ELF::ELFCLASS32) {
+    return elf_data == llvm::ELF::ELFDATA2LSB ? elf_load_problem<llvm::object::ELF32LE>(contents)
+                                              : elf_load_problem<llvm::object::ELF32BE>(contents);
+  }
+  return "truncated ELF header";
+}
 
 LibraryBinaryInfo library_binary_info(const std::string& path) {
   LibraryBinaryInfo result;

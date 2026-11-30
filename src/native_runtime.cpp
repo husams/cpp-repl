@@ -470,6 +470,11 @@ std::vector<NativeImport> native_imports(const NativeModule& module,
   std::map<std::string, NativeImport> undefined;
   for (const auto& symbol : elf->getDynamicSymbolIterators()) {
     auto flags = symbol.getFlags();
+    // Most dynamic symbols are definitions. Skip them before reading their
+    // names, which measures the name with strlen.
+    if (flags && !(*flags & llvm::object::SymbolRef::SF_Undefined)) {
+      continue;
+    }
     auto name = symbol.getName();
     auto type = symbol.getType();
     if (!flags || !name || !type) {

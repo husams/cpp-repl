@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace example {
 
@@ -19,20 +21,32 @@ const std::unordered_set<std::string_view>& keywords() {
       "continue",     "decltype",    "default",    "delete",
       "do",           "dynamic_cast", "else",      "enum",
       "explicit",     "export",      "extern",     "false",
-      "final",        "for",         "friend",     "goto",
+      "for",          "friend",      "goto",
       "if",           "inline",      "mutable",    "namespace",
       "new",          "noexcept",    "not",        "not_eq",
       "nullptr",      "operator",    "or",         "or_eq",
-      "override",     "private",     "protected",  "public",
+      "private",      "protected",   "public",
       "register",     "reinterpret_cast", "return", "sizeof",
       "static",       "static_assert", "static_cast", "struct",
       "switch",       "template",    "this",       "thread_local",
       "throw",        "true",        "try",        "typedef",
       "typeid",       "typename",    "union",      "using",
       "virtual",      "volatile",    "while",      "xor",
-      "xor_eq"};
+      "xor_eq",
+      // Compiler extensions Clang accepts in every mode.
+      "__asm__",      "__attribute__", "__declspec", "__extension__"};
   return kSet;
 }
+
+// Words that became keywords in C++20; ordinary identifiers before that.
+const std::unordered_set<std::string_view>& cxx20_keywords() {
+  static const std::unordered_set<std::string_view> kSet = {
+      "concept", "consteval", "constinit", "co_await", "co_return", "co_yield",
+      "requires"};
+  return kSet;
+}
+
+std::atomic<int> g_lexer_standard{23};
 
 const std::unordered_set<std::string_view>& types() {
   static const std::unordered_set<std::string_view> kSet = {
@@ -108,6 +122,10 @@ class Lexer {
         identifier_or_literal();
       } else if (c == '"' || c == '\'') {
         quoted(i_, c);
+      } else if (c == '[' && peek(1) == '[' && attribute_list_follows()) {
+        bracket('[');
+        bracket('[');
+        attribute_depths_.push_back(stack_.size());
       } else if (c == '(' || c == '[' || c == '{' || c == ')' || c == ']' ||
                  c == '}') {
         bracket(c);
@@ -212,12 +230,104 @@ class Lexer {
     }
 
     TokenKind kind = TokenKind::Identifier;
-    if (keywords().count(word) != 0) {
+    if (keywords().count(word) != 0 ||
+        (g_lexer_standard.load() >= 20 && cxx20_keywords().count(word) != 0) ||
+        contextual_keyword(word, begin)) {
       kind = TokenKind::Keyword;
     } else if (types().count(word) != 0) {
       kind = TokenKind::Type;
     }
+    if ((kind == TokenKind::Identifier || kind == TokenKind::Type) &&
+        !attribute_depths_.empty() && stack_.size() == attribute_depths_.back()) {
+      kind = TokenKind::Attribute;
+    }
     emit(kind, begin, i_);
+  }
+
+  // The last token that is not a comment, or nullptr.
+  const Token* previous_token() const {
+    for (auto it = result_.tokens.rbegin(); it != result_.tokens.rend(); ++it) {
+      if (it->kind != TokenKind::Comment) return &*it;
+    }
+    return nullptr;
+  }
+
+  std::string_view text_of(const Token& token) const {
+    return s_.substr(token.begin, token.end - token.begin);
+  }
+
+  // `final`, `override`, `import` and `module` are keywords only in a few
+  // positions; elsewhere they are ordinary names (`int final = 1;`).
+  bool contextual_keyword(std::string_view word, std::size_t begin) const {
+    const Token* previous = previous_token();
+    if (word == "override" || word == "final") {
+      if (previous == nullptr) return false;
+      const std::string_view before = text_of(*previous);
+      if (previous->kind == TokenKind::Bracket) return before == ")";
+      if (previous->kind == TokenKind::Keyword) {
+        // Qualifiers a virt-specifier may follow, or the other virt-specifier.
+        return before == "const" || before == "volatile" || before == "noexcept" ||
+               before == "override" || before == "final";
+      }
+      if (previous->kind == TokenKind::Operator) return before == "&" || before == "&&";
+      if (word == "final" && (previous->kind == TokenKind::Identifier ||
+                              previous->kind == TokenKind::Type)) {
+        // class-head: `class Name final`
+        std::size_t index = static_cast<std::size_t>(previous - result_.tokens.data());
+        while (index-- > 0) {
+          const Token& head = result_.tokens[index];
+          if (head.kind == TokenKind::Comment) continue;
+          const std::string_view name = text_of(head);
+          return head.kind == TokenKind::Keyword &&
+                 (name == "class" || name == "struct" || name == "union");
+        }
+      }
+      return false;
+    }
+    if ((word == "import" || word == "module") && g_lexer_standard.load() >= 20) {
+      // Module declarations start a statement and are followed by a name,
+      // a header unit or a partition.
+      if (previous != nullptr) {
+        const std::string_view before = text_of(*previous);
+        const bool statement_start = before == ";" || before == "}" || before == "export";
+        if (!statement_start) return false;
+      }
+      std::size_t next = begin + word.size();
+      while (next < s_.size() && (s_[next] == ' ' || s_[next] == '\t')) ++next;
+      return next < s_.size() &&
+             (is_ident_start(static_cast<unsigned char>(s_[next])) || s_[next] == '<' ||
+              s_[next] == '"' || s_[next] == ':');
+    }
+    return false;
+  }
+
+  // At "[[": is this an attribute list (`[[nodiscard]]`) rather than two nested
+  // brackets? It is when the matching "]" is directly followed by another "]".
+  // An unfinished list at the end of the input counts, so colour appears as the
+  // attribute is typed.
+  bool attribute_list_follows() const {
+    // Real attribute lists are short; the cap keeps a run of "[[[[..." linear.
+    constexpr std::size_t kLookahead = 1024;
+    const std::size_t limit = std::min(s_.size(), i_ + 2 + kLookahead);
+    int depth = 0;
+    for (std::size_t j = i_ + 2; j < limit; ++j) {
+      const char d = s_[j];
+      if (d == '"' || d == '\'') {
+        for (++j; j < limit && s_[j] != d; ++j) {
+          if (s_[j] == '\\') ++j;
+        }
+      } else if (d == '(' || d == '[' || d == '{') {
+        ++depth;
+      } else if (d == ')' || d == '}') {
+        --depth;
+      } else if (d == ']') {
+        if (depth == 0) return j + 1 < s_.size() && s_[j + 1] == ']';
+        --depth;
+      } else if (d == ';' && depth == 0) {
+        return false;
+      }
+    }
+    return limit == s_.size();
   }
 
   // i_ is at the opening '"' of R"delim( ... )delim". Returns false (without
@@ -249,9 +359,15 @@ class Lexer {
       result_.unterminated = true;
     } else {
       i_ = close + closing.size();
+      take_suffix();
     }
     emit(TokenKind::String, begin, i_);
     return true;
+  }
+
+  // A user-defined-literal suffix directly after a closing quote: "a"s, 'x'_c.
+  void take_suffix() {
+    while (i_ < s_.size() && is_ident_char(static_cast<unsigned char>(s_[i_]))) ++i_;
   }
 
   // Ordinary string or char literal. `begin` includes any encoding prefix; i_
@@ -272,6 +388,7 @@ class Lexer {
       const char c = s_[i_];
       if (c == quote) {
         ++i_;
+        take_suffix();
         flush(i_);
         return;
       }
@@ -325,6 +442,9 @@ class Lexer {
     } else if (!stack_.empty() && closer_for(stack_.back()) == c) {
       stack_.pop_back();
       emit(TokenKind::Bracket, begin, i_, static_cast<int>(stack_.size()));
+      while (!attribute_depths_.empty() && stack_.size() < attribute_depths_.back()) {
+        attribute_depths_.pop_back();
+      }
     } else {
       emit(TokenKind::UnmatchedBracket, begin, i_);
     }
@@ -365,6 +485,8 @@ class Lexer {
   std::string_view s_;
   std::size_t i_ = 0;
   std::string stack_;
+  // For each open attribute list, the bracket depth of its direct contents.
+  std::vector<std::size_t> attribute_depths_;
   LexResult result_;
 };
 
@@ -381,6 +503,10 @@ bool continues_expression(std::string_view op) {
 }  // namespace
 
 LexResult lex_cpp(std::string_view src) { return Lexer(src).run(); }
+
+void set_lexer_standard(int standard) { g_lexer_standard.store(standard); }
+
+int lexer_standard() { return g_lexer_standard.load(); }
 
 bool is_incomplete(std::string_view src) {
   const LexResult r = lex_cpp(src);

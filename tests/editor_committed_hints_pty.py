@@ -61,7 +61,7 @@ with tempfile.TemporaryDirectory() as cwd:
     check("expression prints its value", "(int) 30" in plain(out["expression"]))
     for index, key in enumerate(("semicolon_effect", "expression_effect", "completed_effect", "commented_effect"), 1):
         check(key + " runs exactly once", f"(int) {index}" in plain(out[key]))
-    saved = (Path(cwd) / ".replxx_history").read_text()
+    saved = (Path(cwd) / ".local/state/cpp-repl/history").read_text()
     check("history contains source without annotations", "a:" not in saved and "-> int" not in saved)
     for key, marker in (("embedded", "committed_add("), ("multiple", "committed_add("),
                         ("nested", "committed_add("), ("method", "HintBox{}.add("),

@@ -16,8 +16,13 @@
 #include "commands.hpp"
 #include "cpp_interpreter.hpp"
 #include "definition_generation.hpp"
+#include "editor_options.hpp"
+#include "execution_guard.hpp"
+#include "help.hpp"
 #include "inspection_output.hpp"
+#include "isolated_run.hpp"
 #include "runtime_inspection.hpp"
+#include "session_control.hpp"
 #include "startup_files.hpp"
 
 namespace example {
@@ -25,6 +30,10 @@ namespace {
 
 // Run outside replxx's input loop so terminal editors inherit cooked input.
 bool edit_source(CppInterpreter& cpp, std::ostream& out) {
+  if (!session_context().external_editor) {
+    out << "error: %edit is not available with --json\n";
+    return false;
+  }
   const char* editor = std::getenv("EDITOR");
   if (!editor || std::string(editor).find_first_not_of(" \t\r\n") == std::string::npos) {
     out << "error: EDITOR is not set; set it to an editor command (for example, vi or code --wait)\n";
@@ -86,16 +95,36 @@ bool edit_source(CppInterpreter& cpp, std::ostream& out) {
     return false;
   }
   if (code.find_first_not_of(" \t\r\n") == std::string::npos) return true;
-  return cpp.execute(code);
+  // Recorded in the session like typed input (%history, %save, %undo and a
+  // restore see it), without the editor's trailing newline.
+  return run_cpp_input(cpp, code.substr(0, code.find_last_not_of(" \t\r\n") + 1));
 }
 
 // %add [path ...]: adds each source file, or lists the added ones.
 bool add_sources(CppInterpreter& cpp, const ParsedCommand& cmd,
                  std::ostream& out) {
-  if (cmd.paths.empty()) {
+  if (cmd.paths.empty() && cmd.add_flags.empty() && !cmd.add_exclude) {
     if (cpp.sources().empty()) out << "no source files added\n";
     for (const std::string& file : cpp.sources()) out << file << '\n';
     return true;
+  }
+  BlockAddOptions options;
+  for (const Operand& flag : cmd.add_flags) {
+    options.recursive |= flag.value == "--recursive";
+    options.from_db |= flag.value == "--from-db";
+    options.dry_run |= flag.value == "--dry-run";
+    options.keep_going |= flag.value == "--keep-going";
+    options.verbose |= flag.value == "--verbose";
+    options.with_main |= flag.value == "--with-main";
+    options.no_probe |= flag.value == "--no-probe";
+  }
+  if (cmd.add_exclude) options.exclude = cmd.add_exclude->value;
+  std::vector<std::string> operands;
+  for (const Operand& p : cmd.paths) operands.push_back(p.value);
+  if (is_block_add(operands, options)) {
+    const BlockAddReport report = cpp.add_source_block(operands, options);
+    for (const std::string& line : format_block_add_report(report, options)) out << line << '\n';
+    return report.ok;
   }
   bool ok = true;
   for (const Operand& p : cmd.paths) {
@@ -127,9 +156,29 @@ bool show_class(CppInterpreter& cpp, const ParsedCommand& cmd,
 
 }  // namespace
 
+CommandResult execute_command_unguarded(LibraryManager& libs, CppInterpreter& cpp,
+                                        const ParsedCommand& cmd, std::ostream& out,
+                                        unsigned source_depth);
+
+// A command can run user code outside the interpreter's own guards: %lib runs
+// a library's static constructors, for example.
 CommandResult execute_command(LibraryManager& libs, CppInterpreter& cpp,
                               const ParsedCommand& cmd, std::ostream& out,
                               unsigned source_depth) {
+  CommandResult result{true, false};
+  const GuardOutcome outcome = run_guarded(GuardScope::Execute, [&] {
+    result = execute_command_unguarded(libs, cpp, cmd, out, source_depth);
+  });
+  if (outcome.faulted()) {
+    out << "error: " << outcome.message() << '\n';
+    return {true, false};
+  }
+  return result;
+}
+
+CommandResult execute_command_unguarded(LibraryManager& libs, CppInterpreter& cpp,
+                                        const ParsedCommand& cmd, std::ostream& out,
+                                        unsigned source_depth) {
   if (!cmd.shell_commands.empty() && cmd.error.empty())
     return execute_command(libs, cpp, expand_shell_substitutions(cmd), out, source_depth);
   if (cmd.kind == CommandKind::Cpp) {
@@ -140,6 +189,11 @@ CommandResult execute_command(LibraryManager& libs, CppInterpreter& cpp,
       cmd.kind != CommandKind::Help && cmd.kind != CommandKind::Quit) {
     out << "error: definitions are pending; use %define, %commit-defines or %cancel-defines\n";
     return {true, false};
+  }
+  if (cmd.error.empty()) {
+    bool handled = false;
+    const CommandResult result = execute_session_command(libs, cpp, cmd, out, handled);
+    if (handled) return result;
   }
   if (cmd.kind == CommandKind::GenerateDefines && cmd.error.empty()) {
     std::string error;
@@ -177,16 +231,17 @@ CommandResult execute_command(LibraryManager& libs, CppInterpreter& cpp,
     return {true, ok};
   }
   if ((cmd.kind == CommandKind::Set || cmd.kind == CommandKind::OptionValue) && cmd.error.empty()) {
-    const auto value = get_repl_option(cpp.options(), cmd.option_name);
+    const auto value = get_option_text(cpp.options(), cmd.option_name);
     if (!value) {
-      out << "error: unknown option '" << cmd.option_name << "'\n";
+      out << "error: " << unknown_option_message(cmd.option_name) << '\n';
       return {true, false};
     }
     if (cmd.kind == CommandKind::Set) {
-      set_repl_option(cpp.options(), cmd.option_name, cmd.option_value->value == "true");
+      set_option_text(cpp.options(), cmd.option_name, cmd.option_value->value);
+      if (cmd.option_name == "history_size" && session_context().set_history_size)
+        session_context().set_history_size(cpp.options().history_size);
     }
-    out << cmd.option_name << " = "
-        << (*get_repl_option(cpp.options(), cmd.option_name) ? "true" : "false") << '\n';
+    out << cmd.option_name << " = " << *get_option_text(cpp.options(), cmd.option_name) << '\n';
     return {true, true};
   }
   if (cmd.kind == CommandKind::DefineVariable && cmd.error.empty()) {
@@ -281,6 +336,14 @@ CommandResult execute_command(LibraryManager& libs, CppInterpreter& cpp,
     out << (type ? *type : "error: " + error + '\n');
     return {true, type.has_value()};
   }
+  if ((cmd.kind == CommandKind::Ir || cmd.kind == CommandKind::Ast) && cmd.error.empty()) {
+    std::string error;
+    const auto text = cmd.kind == CommandKind::Ir
+        ? cpp.symbol_ir(cmd.symbol->value, error)
+        : cpp.symbol_ast(cmd.symbol->value, error, inspection_colors_enabled());
+    out << (text ? *text : "error: " + error + '\n');
+    return {true, text.has_value()};
+  }
   if (cmd.kind == CommandKind::Info && cmd.error.empty()) {
     std::string error;
     if (const auto info = cpp.symbol_info(cmd.symbol->value, error))
@@ -305,16 +368,29 @@ CommandResult execute_command(LibraryManager& libs, CppInterpreter& cpp,
   }
   if (cmd.kind == CommandKind::Symbols && cmd.error.empty()) {
     std::string error;
+    // Long listings are cut by default; "max all" (or 0) prints everything.
+    std::size_t limit = 1000;
+    if (cmd.symbol_limit) {
+      const auto& value = cmd.symbol_limit->value;
+      limit = value == "all" ? 0 : std::strtoull(value.c_str(), nullptr, 10);
+    }
     const auto result = cpp.symbol_list(
         cmd.library_regex ? cmd.library_regex->value : "",
         cmd.name_regex ? cmd.name_regex->value : "", error,
-        cmd.all_symbols.has_value(), cmd.undefined_symbols.has_value());
+        cmd.all_symbols.has_value(), cmd.undefined_symbols.has_value(), limit);
     if (result)
       out << color_inspection(*result, inspection_colors_enabled(), true);
     else
       out << color_inspection("error: " + error + '\n',
                               inspection_colors_enabled());
     return {true, result.has_value()};
+  }
+  if (cmd.kind == CommandKind::Try && cmd.error.empty()) {
+    // A crash, a hang or a change to the session in the child stays there.
+    const IsolatedResult result = run_isolated([&] { return cpp.execute(cmd.code->value); }, 60);
+    const std::string problem = describe_isolated(result);
+    if (!problem.empty()) out << "error: " << problem << '\n';
+    return {true, result.exited && result.status == 0};
   }
   if (cmd.kind == CommandKind::Restore && cmd.error.empty()) {
     std::string error;

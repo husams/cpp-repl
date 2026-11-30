@@ -21,6 +21,7 @@ enum class TokenKind {
   Operator,
   Bracket,           // ( ) [ ] { } that is matched or still open
   UnmatchedBracket,  // closing bracket with no (matching) opener
+  Attribute,         // name inside an [[attribute list]]; the [[ ]] are Brackets
   Other,
 };
 
@@ -43,6 +44,12 @@ struct LexResult {
 
 // Lexes (possibly multi-line, possibly incomplete) C++ source. Never fails.
 LexResult lex_cpp(std::string_view src);
+
+// The language standard (11, 14, 17, 20, 23) whose keywords lex_cpp recognises.
+// `requires`, `concept`, `co_await` and the other C++20 words are keywords only
+// from 20 on. Defaults to 23; the REPL sets it from the session's compiler.
+void set_lexer_standard(int standard);
+int lexer_standard();
 
 // True if a REPL should keep reading instead of submitting `src`: unbalanced
 // brackets, unterminated literal/comment, or a trailing operator or comma.

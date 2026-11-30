@@ -1,5 +1,5 @@
 diff --git a/include/replxx.hxx b/include/replxx.hxx
-index ab3c5e5..47b218f 100644
+index ab3c5e5..21ac624 100644
 --- a/include/replxx.hxx
 +++ b/include/replxx.hxx
 @@ -211,7 +211,10 @@ public:
@@ -76,8 +76,45 @@ index ab3c5e5..47b218f 100644
  
  	/*! \brief Register hints callback.
  	 *
+@@ -613,6 +645,22 @@ public:
+ 	 */
+ 	void set_no_color( bool val );
+ 
++	/*! \brief Colors of the parts replxx draws by itself.
++	 *
++	 * `ghost` is the inline-display text, `menu`/`menu_selected` the selection
++	 * menu rows, `completion_prefix` the common prefix in a completion list. When
++	 * `matching_paren` is false replxx does not recolor the bracket that matches
++	 * the one under the cursor; the highlighter callback is expected to do it.
++	 */
++	struct UiColors {
++		Color ghost = Color::GRAY;
++		Color menu = Color::GRAY;
++		Color menu_selected = Color::BRIGHTGREEN;
++		Color completion_prefix = Color::BRIGHTMAGENTA;
++		bool matching_paren = true;
++	};
++	void set_ui_colors( UiColors const& colors );
++
+ 	/*! \brief Enable/disable (prompt width) indent for multiline entry.
+ 	 *
+ 	 * \param val - if set to true then multiline indent will be enabled.
+@@ -669,6 +717,13 @@ Replxx::Color bold( Replxx::Color color );
+  */
+ Replxx::Color underline( Replxx::Color color );
+ 
++/*! \brief Add `dim` (faint) attribute to color definition.
++ *
++ * \param color - an input color definition.
++ * \return A new color definition with dim attribute set.
++ */
++Replxx::Color dim( Replxx::Color color );
++
+ /*! \brief Create a new grayscale color of given brightness level.
+  *
+  * \param level - a brightness level for new color, must be between 0 (darkest) and 23 (brightest).
 diff --git a/src/replxx.cxx b/src/replxx.cxx
-index d0db804..4eca7f5 100644
+index d0db804..0545464 100644
 --- a/src/replxx.cxx
 +++ b/src/replxx.cxx
 @@ -134,6 +134,10 @@ void Replxx::set_completion_callback( completion_callback_t const& fn ) {
@@ -110,8 +147,30 @@ index d0db804..4eca7f5 100644
  void Replxx::set_hint_callback( hint_callback_t const& fn ) {
  	_impl->set_hint_callback( fn );
  }
+@@ -230,6 +246,10 @@ void Replxx::set_no_color( bool val ) {
+ 	_impl->set_no_color( val );
+ }
+ 
++void Replxx::set_ui_colors( UiColors const& colors_ ) {
++	_impl->set_ui_colors( colors_ );
++}
++
+ void Replxx::set_indent_multiline( bool val ) {
+ 	_impl->set_indent_multiline( val );
+ }
+@@ -316,6 +336,10 @@ Replxx::Color underline( Replxx::Color color_ ) {
+ 	return static_cast<Replxx::Color>( static_cast<int unsigned>( color_ ) | color::UNDERLINE );
+ }
+ 
++Replxx::Color dim( Replxx::Color color_ ) {
++	return static_cast<Replxx::Color>( static_cast<int unsigned>( color_ ) | color::DIM );
++}
++
+ Replxx::Color grayscale( int level_ ) {
+ 	assert( ( level_ >= 0 ) && ( level_ < 24 ) );
+ 	return static_cast<Replxx::Color>( abs( level_ ) % 24 + static_cast<int unsigned>( color::GRAYSCALE ) );
 diff --git a/src/replxx_impl.cxx b/src/replxx_impl.cxx
-index 22ee748..571c86f 100644
+index 22ee748..7fed258 100644
 --- a/src/replxx_impl.cxx
 +++ b/src/replxx_impl.cxx
 @@ -40,6 +40,8 @@ using namespace replxx::color;
@@ -175,7 +234,7 @@ index 22ee748..571c86f 100644
 +			Replxx::SelectionMenuItem const& item( items[index] );
 +			_display.push_back( '\n' );
 +			if ( ! _noColor ) {
-+				set_color( item.selected ? Replxx::Color::BRIGHTGREEN : Replxx::Color::GRAY );
++				set_color( item.selected ? _uiColors.menu_selected : _uiColors.menu );
 +			}
 +			UnicodeString row;
 +			row.assign( item.text.c_str() );
@@ -222,11 +281,12 @@ index 22ee748..571c86f 100644
  		IOModeGuard ioModeGuard( _terminal );
  		_highlighterCallback( _utf8Buffer.get(), colors );
  	}
+-	paren_info_t pi( matching_paren() );
 +	if ( !! _idleHighlighterCallback ) {
 +		IOModeGuard ioModeGuard( _terminal );
 +		_idleHighlighterCallback( _utf8Buffer.get(), colors );
 +	}
- 	paren_info_t pi( matching_paren() );
++	paren_info_t pi( _uiColors.matching_paren ? matching_paren() : paren_info_t{ -1, false } );
  	Replxx::Color ERROR( Replxx::Color::RED | color::bg( Replxx::Color::BRIGHTRED ) );
  	if ( pi.index != -1 ) {
  		colors[pi.index] = pi.error ? ERROR : Replxx::Color::BRIGHTRED;
@@ -237,8 +297,8 @@ index 22ee748..571c86f 100644
 +	for ( int i( 0 ); i <= _data.length(); ++ i ) {
 +		if ( i == _pos ) _displayCursorPosition = static_cast<int>( _display.size() );
 +		while ( inlineIndex < static_cast<int>( inlineDisplays.size() ) && inlineDisplays[inlineIndex].position == i ) {
-+			set_color( Replxx::Color::GRAY );
-+			c = Replxx::Color::GRAY;
++			set_color( _uiColors.ghost );
++			c = _uiColors.ghost;
 +			UnicodeString ghost;
 +			ghost.assign( inlineDisplays[inlineIndex].text.c_str() );
 +			const int ghostStart( static_cast<int>( _display.size() ) );
@@ -370,7 +430,7 @@ index 22ee748..571c86f 100644
  			if ( itemLength > longestCompletion ) {
  				longestCompletion = itemLength;
  			}
-@@ -1253,7 +1376,7 @@ char32_t Replxx::ReplxxImpl::do_complete_line( bool showCompletions_ ) {
+@@ -1253,11 +1376,11 @@ char32_t Replxx::ReplxxImpl::do_complete_line( bool showCompletions_ ) {
  				size_t index = (column * rowCount) + row;
  				if ( index < _completions.size() ) {
  					Completion const& c( _completions[index] );
@@ -379,6 +439,11 @@ index 22ee748..571c86f 100644
  					fflush(stdout);
  
  					if ( longestCommonPrefix > 0 ) {
+-						static UnicodeString const col( ansi_color( Replxx::Color::BRIGHTMAGENTA ) );
++						UnicodeString const col( ansi_color( _uiColors.completion_prefix ) );
+ 						if (!_noColor) {
+ 							_terminal.write32(col.get(), col.length());
+ 						}
 @@ -1271,7 +1394,7 @@ char32_t Replxx::ReplxxImpl::do_complete_line( bool showCompletions_ ) {
  						UnicodeString ac( ansi_color( c.color() ) );
  						_terminal.write32( ac.get(), ac.length() );
@@ -474,8 +539,19 @@ index 22ee748..571c86f 100644
  void Replxx::ReplxxImpl::set_hint_callback( Replxx::hint_callback_t const& fn ) {
  	_hintCallback = fn;
  }
+@@ -2419,6 +2584,10 @@ void Replxx::ReplxxImpl::set_no_color( bool val ) {
+ 	_noColor = val;
+ }
+ 
++void Replxx::ReplxxImpl::set_ui_colors( Replxx::UiColors const& colors_ ) {
++	_uiColors = colors_;
++}
++
+ void Replxx::ReplxxImpl::set_indent_multiline( bool val ) {
+ 	_indentMultiline = val;
+ }
 diff --git a/src/replxx_impl.hxx b/src/replxx_impl.hxx
-index 8f6357b..0f4b8a8 100644
+index 8f6357b..3e97e3b 100644
 --- a/src/replxx_impl.hxx
 +++ b/src/replxx_impl.hxx
 @@ -53,20 +53,38 @@ class Replxx::ReplxxImpl {
@@ -527,7 +603,15 @@ index 8f6357b..0f4b8a8 100644
  	int _displayInputLength;
  	UnicodeString  _hint;
  	int _prefix; // prefix length used in common prefix search
-@@ -136,7 +155,11 @@ private:
+@@ -128,6 +147,7 @@ private:
+ 	bool _immediateCompletion;
+ 	bool _bracketedPaste;
+ 	bool _noColor;
++	Replxx::UiColors _uiColors;
+ 	bool _indentMultiline;
+ 	named_actions_t _namedActions;
+ 	key_press_handlers_t _keyPressHandlers;
+@@ -136,7 +156,11 @@ private:
  	Prompt _prompt;
  	Replxx::modify_callback_t _modifyCallback;
  	Replxx::completion_callback_t _completionCallback;
@@ -539,7 +623,7 @@ index 8f6357b..0f4b8a8 100644
  	Replxx::hint_callback_t _hintCallback;
  	key_presses_t _keyPresses;
  	messages_t _messages;
-@@ -145,6 +168,10 @@ private:
+@@ -145,6 +169,10 @@ private:
  	completions_t _completions;
  	int _completionContextLength;
  	int _completionSelection;
@@ -550,7 +634,7 @@ index 8f6357b..0f4b8a8 100644
  	std::string _preloadedBuffer; // used with set_preload_buffer
  	std::string _errorMessage;
  	UnicodeString _previousSearchText; // remembered across invocations of replxx_input()
-@@ -162,7 +189,11 @@ public:
+@@ -162,7 +190,11 @@ public:
  	virtual ~ReplxxImpl( void );
  	void set_modify_callback( Replxx::modify_callback_t const& fn );
  	void set_completion_callback( Replxx::completion_callback_t const& fn );
@@ -562,3 +646,58 @@ index 8f6357b..0f4b8a8 100644
  	void set_hint_callback( Replxx::hint_callback_t const& fn );
  	char const* input( std::string const& prompt );
  	void history_add( std::string const& line );
+@@ -185,6 +217,7 @@ public:
+ 	void set_immediate_completion( bool val );
+ 	void set_unique_history( bool );
+ 	void set_no_color( bool val );
++	void set_ui_colors( Replxx::UiColors const& colors );
+ 	void set_indent_multiline( bool val );
+ 	void set_max_history_size( int len );
+ 	void set_completion_count_cutoff( int len );
+diff --git a/src/util.cxx b/src/util.cxx
+index 730a753..8bc2393 100644
+--- a/src/util.cxx
++++ b/src/util.cxx
+@@ -124,13 +124,14 @@ char const* ansi_color( Replxx::Color color_ ) {
+ 	int unsigned bg( ( code >> 8 ) & 0xFFu );
+ 	char const* bold( ( code & color::BOLD ) != 0 ? ";1" : "" );
+ 	char const* underline = ( ( code & color::UNDERLINE ) != 0 ? ";4" : "" );
++	char const* dim = ( ( code & color::DIM ) != 0 ? ";2" : "" );
+ 	static int const MAX_COLOR_CODE_SIZE( 32 );
+ 	static char colorBuffer[MAX_COLOR_CODE_SIZE];
+ 	int pos( 0 );
+ 	if ( ( code & static_cast<int unsigned>( Replxx::Color::DEFAULT ) ) != 0 ) {
+-		pos = snprintf( colorBuffer, MAX_COLOR_CODE_SIZE, "\033[0%s%sm", underline, bold );
++		pos = snprintf( colorBuffer, MAX_COLOR_CODE_SIZE, "\033[0%s%s%sm", underline, bold, dim );
+ 	} else if ( fg <= static_cast<int unsigned>( Replxx::Color::LIGHTGRAY ) ) {
+-		pos = snprintf( colorBuffer, MAX_COLOR_CODE_SIZE, "\033[0;22;3%d%s%sm", fg, underline, bold );
++		pos = snprintf( colorBuffer, MAX_COLOR_CODE_SIZE, "\033[0;22;3%d%s%s%sm", fg, underline, bold, dim );
+ 	} else if ( fg <= static_cast<int unsigned>( Replxx::Color::WHITE ) ) {
+ #ifdef _WIN32
+ 		static bool const has256colorDefault( true );
+@@ -139,10 +140,10 @@ char const* ansi_color( Replxx::Color color_ ) {
+ #endif
+ 		static char const* TERM( getenv( "TERM" ) );
+ 		static bool const has256color( TERM ? ( strstr( TERM, "256" ) != nullptr ) : has256colorDefault );
+-		static char const* ansiEscapeCodeTemplate = has256color ? "\033[0;9%d%s%sm" : "\033[0;1;3%d%s%sm";
+-		pos = snprintf( colorBuffer, MAX_COLOR_CODE_SIZE, ansiEscapeCodeTemplate, fg - static_cast<int>( Replxx::Color::GRAY ), underline, bold );
++		static char const* ansiEscapeCodeTemplate = has256color ? "\033[0;9%d%s%s%sm" : "\033[0;1;3%d%s%s%sm";
++		pos = snprintf( colorBuffer, MAX_COLOR_CODE_SIZE, ansiEscapeCodeTemplate, fg - static_cast<int>( Replxx::Color::GRAY ), underline, bold, dim );
+ 	} else {
+-		pos = snprintf( colorBuffer, MAX_COLOR_CODE_SIZE, "\033[0;38;5;%d%s%sm", fg, underline, bold );
++		pos = snprintf( colorBuffer, MAX_COLOR_CODE_SIZE, "\033[0;38;5;%d%s%s%sm", fg, underline, bold, dim );
+ 	}
+ 	if ( ( code & color::BACKGROUND_COLOR_SET ) == 0 ) {
+ 		return colorBuffer;
+diff --git a/src/util.hxx b/src/util.hxx
+index e77c641..c3a25de 100644
+--- a/src/util.hxx
++++ b/src/util.hxx
+@@ -11,6 +11,7 @@ static int unsigned const GRAYSCALE = 232u;
+ static int unsigned const BOLD = 1u << 17u;
+ static int unsigned const UNDERLINE = 1u << 18u;
+ static int unsigned const BACKGROUND_COLOR_SET = 1u << 19u;
++static int unsigned const DIM = 1u << 20u;
+ }
+ 
+ inline bool is_control_code(char32_t testChar) {

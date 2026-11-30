@@ -320,7 +320,8 @@ std::vector<SymbolDescription> native_symbol_details(const std::string& input) {
     query = readable_symbol_name(query);
   }
   std::vector<LoadedSymbol> exports;
-  native_loaded_symbols(std::regex(""), std::regex("^" + escaped(query) + "(\\(|$)"), exports);
+  native_loaded_symbols(std::regex(""), std::regex("^" + escaped(query) + "(\\(|$)"), exports, true,
+                        query);
   std::vector<SymbolDescription> result;
   for (const auto& symbol : exports) {
     SymbolDescription block;
@@ -466,13 +467,13 @@ std::vector<SymbolDescription> native_symbol_details(const std::string& input) {
     if (target.kind != "function") {
       continue;
     }
-    std::vector<LoadedSymbol> callers;
-    native_loaded_symbols(std::regex("^" + escaped(target.library) + "$"), std::regex(""), callers);
-    if (callers.size() > 2048) {
+    if (native_export_count(target.library) > 2048) {
       result[i].fields.emplace_back("Native scan",
                                     "not scanned (large image); import sites are shown");
       continue;
     }
+    std::vector<LoadedSymbol> callers;
+    native_loaded_symbols(std::regex("^" + escaped(target.library) + "$"), std::regex(""), callers);
     for (const auto& caller : callers) {
       if (caller.kind != "function" || !caller.address) {
         continue;

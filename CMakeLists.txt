@@ -78,14 +78,17 @@ list(REMOVE_DUPLICATES CMAKE_INSTALL_RPATH)
 
 add_library(example_core STATIC
   src/commands.cpp src/shell_substitution.cpp src/cpp_lexer.cpp src/highlight_cpp.cpp
-  src/highlight_repl.cpp src/library_manager.cpp src/library_dependencies.cpp src/inspection_output.cpp)
+  src/highlight_repl.cpp src/editor_theme.cpp src/editor_options.cpp src/editor_indent.cpp src/library_manager.cpp src/library_dependencies.cpp src/inspection_output.cpp)
+target_sources(example_core PRIVATE src/input_preparation.cpp)
 target_include_directories(example_core PUBLIC src)
 target_include_directories(example_core SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_link_libraries(example_core PUBLIC replxx ${CMAKE_DL_LIBS}
   ${CPP_REPL_FILESYSTEM_LIBRARIES} PRIVATE LLVM)
 target_compile_options(example_core PRIVATE -Wall -Wextra -Wpedantic)
 
-add_library(cpp_interp STATIC src/cpp_interpreter.cpp src/editor_analysis.cpp src/editor_pch.cpp src/cpp_inspect.cpp src/cpp_symbols.cpp src/function_hooks.cpp src/loaded_symbols.cpp src/runtime_inspection.cpp src/project_compilation_database.cpp src/source_compile_options.cpp src/startup_files.cpp src/session_commands.cpp src/native_symbol_exports.cpp)
+add_library(cpp_interp STATIC src/cpp_interpreter.cpp src/editor_analysis.cpp src/editor_background.cpp src/editor_diagnostic.cpp src/editor_pch.cpp src/cpp_inspect.cpp src/cpp_symbols.cpp src/function_hooks.cpp src/loaded_symbols.cpp src/runtime_inspection.cpp src/project_compilation_database.cpp src/source_compile_options.cpp src/language_compat.cpp src/exception_spec.cpp src/startup_files.cpp src/session_commands.cpp src/native_symbol_exports.cpp src/block_add.cpp src/source_batch.cpp)
+target_sources(example_core PRIVATE src/help.cpp src/session_journal.cpp src/session_state.cpp)
+
 find_program(CPP_REPL_CLANG_EXECUTABLE NAMES clang
   HINTS "${LLVM_TOOLS_BINARY_DIR}" "${LLVM_INSTALL_PREFIX}/bin" REQUIRED)
 set(REPLXX_NATIVE_SOURCE src/native_call_patch.cpp)
@@ -110,8 +113,13 @@ if(REPLXX_NATIVE_PLATFORM_SUPPORTED)
     target_sources(cpp_interp PRIVATE src/native_runtime.cpp)
   endif()
 endif()
-target_sources(cpp_interp PRIVATE ${REPLXX_NATIVE_SOURCE} src/assembly.cpp src/editor_ui.cpp src/editor_input.cpp src/editor_call.cpp
-  src/definition_shadowing.cpp src/source_reload.cpp src/interpreter_symbols.cpp src/definition_generation.cpp)
+target_sources(cpp_interp PRIVATE ${REPLXX_NATIVE_SOURCE} src/assembly.cpp src/ir_inspection.cpp src/editor_ui.cpp src/editor_input.cpp src/editor_call.cpp
+  src/definition_shadowing.cpp src/source_reload.cpp src/interpreter_symbols.cpp src/definition_generation.cpp
+  src/value_format.cpp src/value_capture.cpp)
+target_sources(cpp_interp PRIVATE src/execution_guard.cpp src/isolated_run.cpp)
+# Large-session performance helpers.
+target_sources(cpp_interp PRIVATE src/hook_symbol_index.cpp src/native_symbol_cache.cpp
+  src/keyword_table.cpp src/file_stamp.cpp src/pch_cache_limits.cpp)
 target_include_directories(cpp_interp PUBLIC src)
 target_include_directories(cpp_interp PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_include_directories(cpp_interp SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${CLANG_INCLUDE_DIRS})
@@ -122,7 +130,8 @@ target_compile_definitions(cpp_interp PRIVATE ${CPP_REPL_LLVM_DEFINITIONS}
   CPP_REPL_LLVM_PREFIX="${LLVM_INSTALL_PREFIX}"
   CPP_REPL_RESOURCE_DIR="${CPP_REPL_CLANG_RESOURCE_DIR}")
 # libclang-cpp and libLLVM contain clangInterpreter and the ORC JIT.
-target_link_libraries(cpp_interp PUBLIC example_core clang-cpp LLVM)
+find_package(Threads REQUIRED)
+target_link_libraries(cpp_interp PUBLIC example_core clang-cpp LLVM Threads::Threads)
 set(CPP_REPL_STDLIB_SUPPORT_LIBRARIES "AUTO" CACHE STRING
   "Additional standard-library support archives for the JIT; AUTO detects GCC Toolset nonshared support")
 set(_cpp_repl_support_libraries ${CPP_REPL_FILESYSTEM_LIBRARIES})
@@ -154,6 +163,8 @@ if(NOT LLVM_ENABLE_RTTI)
 endif()
 target_compile_options(cpp_interp PRIVATE -Wall -Wextra -Wpedantic)
 
+target_sources(cpp_interp PRIVATE src/command_line.cpp src/json_batch.cpp src/session_control.cpp src/pager.cpp src/cpp_interpreter_session.cpp)
+
 add_executable(cpp-repl src/main.cpp src/repl.cpp)
 target_link_libraries(cpp-repl PRIVATE cpp_interp)
 target_compile_options(cpp-repl PRIVATE -Wall -Wextra -Wpedantic)
@@ -179,6 +190,11 @@ if(REPLXX_EXAMPLE_BUILD_TESTS)
   target_link_libraries(cpp_lexer_test PRIVATE example_core GTest::gtest_main)
   target_compile_options(cpp_lexer_test PRIVATE -Wall -Wextra -Wpedantic)
   gtest_discover_tests(cpp_lexer_test)
+
+  add_executable(input_preparation_test tests/input_preparation_test.cpp)
+  target_link_libraries(input_preparation_test PRIVATE example_core GTest::gtest_main)
+  target_compile_options(input_preparation_test PRIVATE -Wall -Wextra -Wpedantic)
+  gtest_discover_tests(input_preparation_test)
 
   add_executable(commands_test tests/commands_test.cpp)
   target_link_libraries(commands_test PRIVATE example_core GTest::gtest_main)
@@ -220,7 +236,7 @@ if(REPLXX_EXAMPLE_BUILD_TESTS)
   add_dependencies(library_dependency_test ctk_direct_root ctk_nested_root ctk_retry_root)
   gtest_discover_tests(library_dependency_test)
 
-  add_executable(cpp_interpreter_test tests/cpp_interpreter_test.cpp tests/assembly_test.cpp tests/template_callables_test.cpp
+  add_executable(cpp_interpreter_test tests/cpp_interpreter_test.cpp tests/assembly_test.cpp tests/ir_ast_test.cpp tests/pager_options_test.cpp tests/block_add_test.cpp tests/template_callables_test.cpp
     tests/toolchain_test.cpp
     tests/editor_context_test.cpp tests/editor_pch_test.cpp tests/editor_input_test.cpp tests/editor_call_test.cpp
     tests/expression_values_test.cpp tests/repl_options_session_test.cpp tests/external_editor_test.cpp)
@@ -285,24 +301,88 @@ if(REPLXX_EXAMPLE_BUILD_TESTS)
     HOOK_TEST_LIBRARY="$<TARGET_FILE:hook_test_library>"
     HOOK_TEST_HEADER="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/hook_library.hpp")
   add_dependencies(cpp_interpreter_test hook_test_library)
+  target_sources(cpp_interpreter_test PRIVATE tests/perf_hooks_shadowing_test.cpp
+    tests/perf_native_symbols_test.cpp tests/perf_source_state_test.cpp)
   target_link_libraries(cpp_interpreter_test PRIVATE cpp_interp GTest::gtest_main)
   target_compile_options(cpp_interpreter_test PRIVATE -Wall -Wextra -Wpedantic)
   gtest_discover_tests(cpp_interpreter_test DISCOVERY_TIMEOUT 30)
+
+  add_executable(execution_guard_test tests/execution_guard_test.cpp)
+  target_link_libraries(execution_guard_test PRIVATE cpp_interp GTest::gtest_main)
+  target_include_directories(execution_guard_test SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+  target_compile_options(execution_guard_test PRIVATE -Wall -Wextra -Wpedantic)
+  gtest_discover_tests(execution_guard_test DISCOVERY_TIMEOUT 30)
+
+  add_executable(isolated_run_test tests/isolated_run_test.cpp)
+  target_link_libraries(isolated_run_test PRIVATE cpp_interp GTest::gtest_main)
+  target_include_directories(isolated_run_test SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+  target_compile_options(isolated_run_test PRIVATE -Wall -Wextra -Wpedantic)
+  gtest_discover_tests(isolated_run_test DISCOVERY_TIMEOUT 30)
+
+  add_executable(keyword_table_test tests/perf_keyword_table_test.cpp)
+  target_link_libraries(keyword_table_test PRIVATE cpp_interp GTest::gtest_main)
+  target_include_directories(keyword_table_test SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${CLANG_INCLUDE_DIRS})
+  target_compile_options(keyword_table_test PRIVATE -Wall -Wextra -Wpedantic)
+  gtest_discover_tests(keyword_table_test DISCOVERY_TIMEOUT 30)
 
   add_executable(record_members_test tests/record_members_test.cpp)
   target_link_libraries(record_members_test PRIVATE cpp_interp GTest::gtest_main)
   target_compile_options(record_members_test PRIVATE -Wall -Wextra -Wpedantic)
   gtest_discover_tests(record_members_test DISCOVERY_TIMEOUT 30)
 
+  add_executable(value_format_test tests/value_format_test.cpp)
+  target_link_libraries(value_format_test PRIVATE cpp_interp GTest::gtest_main)
+  target_compile_options(value_format_test PRIVATE -Wall -Wextra -Wpedantic)
+  gtest_discover_tests(value_format_test DISCOVERY_TIMEOUT 30)
+
+  add_executable(highlight_test tests/highlight_test.cpp)
+  target_link_libraries(highlight_test PRIVATE cpp_interp GTest::gtest_main)
+  target_compile_options(highlight_test PRIVATE -Wall -Wextra -Wpedantic)
+  gtest_discover_tests(highlight_test DISCOVERY_TIMEOUT 30)
+
+  # Developer tool: prints editor analysis so two builds can be compared with diff.
+  add_executable(editor_dump tests/tools/editor_dump.cpp)
+  target_link_libraries(editor_dump PRIVATE cpp_interp)
+  target_compile_options(editor_dump PRIVATE -Wall -Wextra -Wpedantic)
+
+  add_executable(editor_worker_test tests/editor_background_test.cpp tests/editor_worker_test.cpp)
+  target_link_libraries(editor_worker_test PRIVATE cpp_interp GTest::gtest_main)
+  target_include_directories(editor_worker_test SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+  target_compile_options(editor_worker_test PRIVATE -Wall -Wextra -Wpedantic)
+  gtest_discover_tests(editor_worker_test DISCOVERY_TIMEOUT 30)
+
   add_executable(compilation_database_test tests/compilation_database_test.cpp)
+  target_sources(compilation_database_test PRIVATE tests/perf_compilation_database_index_test.cpp)
   target_link_libraries(compilation_database_test PRIVATE cpp_interp GTest::gtest_main)
   target_compile_options(compilation_database_test PRIVATE -Wall -Wextra -Wpedantic)
   gtest_discover_tests(compilation_database_test DISCOVERY_TIMEOUT 30)
+
+  add_executable(language_compat_test tests/language_compat_test.cpp)
+  target_link_libraries(language_compat_test PRIVATE cpp_interp GTest::gtest_main)
+  target_compile_options(language_compat_test PRIVATE -Wall -Wextra -Wpedantic)
+  gtest_discover_tests(language_compat_test DISCOVERY_TIMEOUT 30)
+
+  add_executable(defects_test tests/defects_test.cpp)
+  target_link_libraries(defects_test PRIVATE cpp_interp GTest::gtest_main)
+  target_compile_options(defects_test PRIVATE -Wall -Wextra -Wpedantic)
+  gtest_discover_tests(defects_test DISCOVERY_TIMEOUT 30)
+  add_executable(session_state_test tests/session_state_test.cpp tests/help_test.cpp)
+  target_link_libraries(session_state_test PRIVATE example_core GTest::gtest_main)
+  target_compile_options(session_state_test PRIVATE -Wall -Wextra -Wpedantic)
+  gtest_discover_tests(session_state_test)
+
+  add_executable(session_control_test tests/command_line_test.cpp tests/session_control_test.cpp)
+  target_link_libraries(session_control_test PRIVATE cpp_interp GTest::gtest_main)
+  target_compile_options(session_control_test PRIVATE -Wall -Wextra -Wpedantic)
+  gtest_discover_tests(session_control_test DISCOVERY_TIMEOUT 30)
 
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_FOUND AND NOT WIN32)
     add_test(NAME editor_overload_menu_pty
              COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_overload_menu_pty.py
+                     $<TARGET_FILE:cpp-repl>)
+    add_test(NAME closed_output_pipe
+             COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/closed_output_pipe.py
                      $<TARGET_FILE:cpp-repl>)
     add_test(NAME repl_options_pty
              COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/repl_options_pty.py
@@ -326,6 +406,10 @@ if(REPLXX_EXAMPLE_BUILD_TESTS)
              COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_typing_lag_pty.py
                      $<TARGET_FILE:cpp-repl>)
     set_tests_properties(editor_typing_lag_pty PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
+    add_test(NAME editor_worker_pty
+             COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_worker_pty.py
+                     $<TARGET_FILE:cpp-repl>)
+    set_tests_properties(editor_worker_pty PROPERTIES TIMEOUT 240)
     add_test(NAME editor_review_regressions_pty
              COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_review_regressions_pty.py
                      $<TARGET_FILE:cpp-repl>)
@@ -336,8 +420,27 @@ if(REPLXX_EXAMPLE_BUILD_TESTS)
              COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/external_editor_pty.py
                      $<TARGET_FILE:cpp-repl>)
     set_tests_properties(external_editor_pty PROPERTIES TIMEOUT 90)
+    add_test(NAME highlight_pty
+             COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/highlight_pty.py
+                     $<TARGET_FILE:cpp-repl>)
     add_test(NAME editor_pty
              COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_pty.py
+                     $<TARGET_FILE:cpp-repl>)
+    add_test(NAME edit_integration_pty
+             COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/edit_integration_pty.py
+                     $<TARGET_FILE:cpp-repl>)
+    add_test(NAME history_size_pty
+             COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/history_size_pty.py
+                     $<TARGET_FILE:cpp-repl>)
+    add_test(NAME pager_pty
+             COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/pager_pty.py
+                     $<TARGET_FILE:cpp-repl>)
+    set_tests_properties(pager_pty PROPERTIES TIMEOUT 240)
+    add_test(NAME session_pty
+             COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/session_pty.py
+                     $<TARGET_FILE:cpp-repl>)
+    add_test(NAME execution_guard_pty
+             COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/execution_guard_pty.py
                      $<TARGET_FILE:cpp-repl>)
     add_test(NAME pty_smoke
              COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/pty_smoke.py
@@ -347,6 +450,13 @@ if(REPLXX_EXAMPLE_BUILD_TESTS)
                      $<TARGET_FILE:unresolved_virtuals_test_library>
                      ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/unresolved_virtuals.hpp
                      $<TARGET_FILE:hook_test_library>)
+  endif()
+
+  if(Python3_FOUND AND NOT WIN32)
+    add_test(NAME execution_guard_session
+             COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/execution_guard_session.py
+                     $<TARGET_FILE:cpp-repl>)
+    set_tests_properties(execution_guard_session PROPERTIES TIMEOUT 900)
   endif()
 
   get_filename_component(CPP_REPL_TEST_CLANG_BIN "${CPP_REPL_CLANG_EXECUTABLE}" DIRECTORY)

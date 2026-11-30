@@ -1,6 +1,7 @@
 #ifndef CPP_REPL_EDITOR_PCH_HPP
 #define CPP_REPL_EDITOR_PCH_HPP
 
+#include <cstddef>
 #include <map>
 #include <set>
 #include <string>
@@ -35,6 +36,8 @@ public:
   bool active() const noexcept;
   const std::string& cache_path() const noexcept;
   const std::string& status() const noexcept;
+  // Files read and hashed to validate a cached PCH (zero when stamps sufficed).
+  std::size_t validation_reads() const noexcept;
 
 private:
   std::vector<std::string> prefix_;
@@ -60,6 +63,7 @@ private:
   bool active_ = false;
   bool capture_started_ = false;
   bool warm_cache_validated_ = false;
+  std::size_t validation_reads_ = 0;
 };
 
 } // namespace example

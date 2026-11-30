@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -57,8 +58,21 @@ struct SemanticToken {
   SemanticKind kind = SemanticKind::Variable;
 };
 
+// An error in the analysed text, in source order: byte offsets and Clang's
+// message. Errors at the very end of the text are left out, since that is
+// where the user is still typing.
+struct EditorDiagnostic {
+  std::size_t begin = 0;
+  std::size_t end = 0;
+  std::string message;
+};
+
 struct EditorAnalysis {
   bool pch_loaded = false;
+  // Set when an EditorCancelScope flag fired; the other fields are incomplete.
+  bool cancelled = false;
+  // Set when a session declaration could not be imported into the analysis.
+  bool imports_failed = false;
   std::string pch_error;
   std::vector<CompletionItem> items;
   std::vector<std::string> signatures;
@@ -68,6 +82,22 @@ struct EditorAnalysis {
   // token such as an include path.
   std::optional<std::string> completion_prefix;
   std::vector<SemanticToken> tokens;
+  // Only set by semantic (non-completion) analysis, and only when the session
+  // declarations it depends on were all available. At most a few, first first.
+  std::vector<EditorDiagnostic> diagnostics;
+};
+
+// While alive, analyses started on this thread stop early once `flag` is true.
+// The editor's background worker uses it to drop work when a key arrives.
+class EditorCancelScope {
+public:
+  explicit EditorCancelScope(const std::atomic<bool>& flag);
+  ~EditorCancelScope();
+  EditorCancelScope(const EditorCancelScope&) = delete;
+  EditorCancelScope& operator=(const EditorCancelScope&) = delete;
+
+private:
+  const std::atomic<bool>* previous_;
 };
 
 // Uses a disposable syntax-only compiler; never executes edited input.

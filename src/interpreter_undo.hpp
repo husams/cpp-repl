@@ -3,6 +3,7 @@
 #include <memory>
 
 #include "diagnostic_scope.hpp"
+#include "execution_guard.hpp"
 
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/DeclCXX.h"
@@ -157,7 +158,7 @@ class ParseDiagnostics : public clang::ForwardingDiagnosticConsumer {
 inline llvm::Expected<clang::PartialTranslationUnit&> parse_input(clang::Interpreter& interpreter,
                                                                   llvm::StringRef code) {
   ParseDiagnostics diagnostics(interpreter);
-  auto parsed = interpreter.Parse(code);
+  auto parsed = guarded_parse(interpreter, code);
   if (!parsed) {
     auto& context = interpreter.getASTContext();
     restore_lookup(context, context.getTranslationUnitDecl());
