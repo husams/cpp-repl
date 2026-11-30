@@ -1,8 +1,17 @@
 #include "session_commands.hpp"
 
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <ostream>
 #include <string>
 #include <vector>
+
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "commands.hpp"
 #include "cpp_interpreter.hpp"
@@ -13,6 +22,72 @@
 
 namespace example {
 namespace {
+
+// Run outside replxx's input loop so terminal editors inherit cooked input.
+bool edit_source(CppInterpreter& cpp, std::ostream& out) {
+  const char* editor = std::getenv("EDITOR");
+  if (!editor || std::string(editor).find_first_not_of(" \t\r\n") == std::string::npos) {
+    out << "error: EDITOR is not set; set it to an editor command (for example, vi or code --wait)\n";
+    return false;
+  }
+  std::error_code ec;
+  const char* tmp = std::getenv("TMP");
+  const auto directory = tmp && *tmp ? std::filesystem::path(tmp)
+                                     : std::filesystem::temp_directory_path(ec);
+  if (ec) {
+    out << "error: cannot find temporary directory: " << ec.message() << '\n';
+    return false;
+  }
+  std::string path = (directory / "cpp-repl-edit-XXXXXX.cpp").string();
+  const int fd = mkstemps(path.data(), 4);
+  if (fd == -1) {
+    out << "error: cannot create editor temporary file: " << std::strerror(errno) << '\n';
+    return false;
+  }
+  struct Cleanup {
+    const std::string& path;
+    std::ostream& out;
+    ~Cleanup() {
+      std::error_code error;
+      std::filesystem::remove(path, error);
+      if (error) out << "error: cannot remove editor temporary file '" << path
+                     << "': " << error.message() << '\n';
+    }
+  } cleanup{path, out};
+  close(fd);
+
+  // EDITOR is a shell command (and can contain flags). Quote only the path.
+  std::string quoted = "'";
+  for (char c : path) quoted += c == '\'' ? "'\\''" : std::string(1, c);
+  quoted += '\'';
+  out.flush();
+  const int status = std::system((std::string(editor) + " " + quoted).c_str());
+  if (status == -1) {
+    out << "error: cannot start editor: " << std::strerror(errno) << '\n';
+    return false;
+  }
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    out << "error: editor ";
+    if (WIFEXITED(status)) out << "failed with exit status " << WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) out << "terminated by signal " << WTERMSIG(status);
+    else out << "did not exit normally";
+    out << "; input was not added\n";
+    return false;
+  }
+  std::ifstream file(path, std::ios::binary);
+  if (!file) {
+    out << "error: cannot read editor temporary file '" << path << "'\n";
+    return false;
+  }
+  const std::string code{std::istreambuf_iterator<char>(file),
+                         std::istreambuf_iterator<char>()};
+  if (file.bad()) {
+    out << "error: failed reading editor temporary file '" << path << "'\n";
+    return false;
+  }
+  if (code.find_first_not_of(" \t\r\n") == std::string::npos) return true;
+  return cpp.execute(code);
+}
 
 // %add [path ...]: adds each source file, or lists the added ones.
 bool add_sources(CppInterpreter& cpp, const ParsedCommand& cmd,
@@ -162,6 +237,9 @@ CommandResult execute_command(LibraryManager& libs, CppInterpreter& cpp,
       out << color_inspection(result, inspection_colors_enabled());
       return {true, updated};
     }
+  }
+  if (cmd.kind == CommandKind::Edit && cmd.error.empty()) {
+    return {true, edit_source(cpp, out)};
   }
   if (cmd.kind == CommandKind::Add && cmd.error.empty()) {
     return {true, add_sources(cpp, cmd, out)};

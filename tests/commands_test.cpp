@@ -102,6 +102,14 @@ TEST(Dispatch, BangStreamsBothOutputsAndReportsFailureAfterOutput) {
   EXPECT_NE(out.str().find("terminated by signal"), std::string::npos);
 }
 
+TEST(Grammar, EditTakesNoArguments) {
+  const auto cmd = parse_command("  %edit  ");
+  EXPECT_EQ(cmd.kind, CommandKind::Edit);
+  EXPECT_TRUE(cmd.error.empty());
+  EXPECT_EQ(parse_command("%edit file.cpp").error, "%edit takes no arguments");
+  EXPECT_TRUE(contains(command_names(), "%edit"));
+}
+
 TEST(ParseCommand, LeadingWhitespaceAndNoArgument) {
   const ParsedCommand cmd = parse_command("  %help");
   EXPECT_EQ(cmd.kind, CommandKind::Help);
@@ -804,7 +812,7 @@ TEST(Dispatch, QuitStopsAndHelpListsCommands) {
   for (const std::string& name : command_names()) {
     EXPECT_NE(out.str().find(name), std::string::npos) << name;
   }
-  EXPECT_EQ(command_names().size(), 36u);
+  EXPECT_EQ(command_names().size(), 37u);
 }
 
 TEST(Dispatch, PathsShowsConfiguredDirectoriesAndLoaderSettings) {

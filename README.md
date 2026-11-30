@@ -366,6 +366,19 @@ A leading `!` selects the shell; parenthesize a C++ negation, such as `(!x)`.
   session. Quote paths with spaces. Relative paths use the session's working
   directory. Execution stops at the first error and cancels any uncommitted
   definitions prepared by the script.
+- `%edit` - open a new, empty temporary `.cpp` file with `$EDITOR`. After the
+  editor saves and exits successfully, read and run its contents as C++ input
+  in the current session, then delete the temporary file. Existing session
+  declarations and compile options are available. The file is created under
+  `$TMP` when set, otherwise the system temporary directory (including `$TMPDIR`).
+  Set the editor before starting the REPL, for example `export EDITOR=vim` or
+  `export EDITOR="code --wait"`. Editor arguments and shell quoting are supported;
+  GUI editors must use their wait option so they do not return before editing
+  finishes. An unset or empty `$EDITOR` reports an error. Empty input leaves
+  the session unchanged. An editor failure does not run the file; temporary
+  files are also deleted on editor, read, or compilation failure. Edited input
+  is retained in the session, not registered as a file for `%add` or `%reload`.
+
 - `%add [path ...]` - parse and run C++ source files in the session, as if
   each were `#include`d. Diagnostics then point into the file, and its own
   `#include "..."` lines resolve next to it. Each file can be added once. Its
@@ -704,6 +717,7 @@ libs      := "%libs" [ "all" ] [ regex ]
 paths     := "%paths"
 libinfo   := "%libinfo" library
 add       := "%add" { path }
+edit      := "%edit"
 reload    := "%reload" { path }
 compile-opts := "%compile-opts" [ file ]
 add-compile-opt := "%add-compile-opt" [ file ] flag { flag-or-value }
