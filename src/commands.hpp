@@ -18,7 +18,7 @@ namespace example {
 //
 // clang-format off
 //   command   := lib | libs | libinfo | paths | add-path | add | reload | class | methods | fields | info
-//              | type | shell | symbols | demangle | define | hook | hooks | restore | compile-opts
+//              | type | asm | shell | symbols | demangle | define | hook | hooks | restore | compile-opts
 //              | add-compile-opt | set-compile-opts | use-compile-opts | set | clear | help | quit
 //   set       := "%set" option "=" ("true" | "false")
 //   option    := "print_values" | "keep_hints"
@@ -43,6 +43,7 @@ namespace example {
 //   access    := "public" | "private" | "protected" | "all"
 //   info      := "%info" symbol                  qualified or mangled name
 //   type      := "%type" symbol                  print the declared type
+//   asm       := "%asm" symbol                   disassemble a function or method
 //   shell     := "!" shell-command               one physical line, /bin/sh -c
 //   demangle  := "%demangle" symbol              mangled or plain name
 //   define    := "%define" (symbol | signature) "cpp`" (initializer | body) "`"
@@ -84,6 +85,7 @@ enum class CommandKind {
   Fields,
   Info,
   Type,
+  Asm,
   Shell,
   Demangle,
   DefineVariable,

@@ -1,4 +1,5 @@
 #include "cpp_interpreter.hpp"
+#include "assembly.hpp"
 
 #include <dlfcn.h>
 #include <unistd.h>
@@ -409,6 +410,7 @@ CppInterpreter::CppInterpreter(std::unique_ptr<clang::Interpreter> interp,
     : native_exports_(std::make_unique<NativeSymbolExports>()),
       interp_(std::move(interp)), jit_(jit), hooks_(*interp_, jit_), args_(std::move(args)),
       database_(std::move(database)) {
+  assembly_ = AssemblyCatalog::attach(jit_);
   source_reload_ = std::make_unique<SourceReload>(*interp_->getCompilerInstance());
   editor_pch_ = std::make_unique<EditorPchCache>();
 }

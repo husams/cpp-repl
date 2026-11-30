@@ -490,6 +490,18 @@ A leading `!` selects the shell; parenthesize a C++ negation, such as `(!x)`.
   `%demangle __ZN5Point3incEi` prints `Point::inc(int)`. Quote names containing
   spaces. Tab completion and `%help` include the command; startup scripts can
   use it too.
+- `%asm <symbol>` - dump machine assembly for an emitted function or method,
+  with instruction addresses and offsets. Examples: `%asm add`,
+  `%asm Calculator::add`, `%asm 'Calculator::add(int) const'`, or `%asm _Z3addii`.
+  A plain name shows all overloads; a typed signature or mangled name selects one.
+  Quote operands containing spaces. Session functions and loaded native library
+  functions are supported; native exports do not require headers. Inspection
+  never calls the function. For session functions routed through hooks, this
+  shows the preserved original body and identifies its code symbol. Inline
+  functions that have not been emitted, unresolved declarations, and native
+  images without available function bounds produce an explicit diagnostic.
+  Disassembly uses symbol bounds, including any trailing alignment padding,
+  and does not stop at the first return instruction.
 - `%syminfo <symbol>` (also `%info`) - inspect a qualified C++ name (such as `Calculator::add`),
   a mangled name, or a JIT symbol. Shows aligned fields for the declaration,
   type, linkage, definition, source location and available address. Functions
@@ -707,6 +719,7 @@ hooks     := "%hooks"
 info      := "%info" symbol
 syminfo   := "%syminfo" symbol
 type      := "%type" symbol
+asm       := "%asm" symbol
 shell     := "!" shell-command                 single physical line
 demangle  := "%demangle" symbol
 define    := "%define" (symbol | signature) "cpp`" (initializer | body) "`"

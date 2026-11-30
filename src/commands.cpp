@@ -558,6 +558,8 @@ const std::vector<CommandInfo>& command_table() {
        "show symbol definitions, imports and reference sites"},
       {"%type", CommandKind::Type, " <symbol>",
        "print a symbol's declared type (functions: (parameters) -> result)"},
+      {"%asm", CommandKind::Asm, " <symbol>",
+       "dump assembly for a function or method (name, signature or mangled name)"},
       {"!", CommandKind::Shell, " <shell-command>",
        "run one shell line and print stdout and stderr"},
       {"%demangle", CommandKind::Demangle, " <symbol>",
@@ -739,6 +741,7 @@ ParsedCommand parse_command(std::string_view text, bool allow_shell) {
       break;
     case CommandKind::Info:
     case CommandKind::Type:
+    case CommandKind::Asm:
     case CommandKind::Demangle:
     case CommandKind::LibInfo:
       parse_inspection_operand(text, cmd, true, cmd.arg_begin);
@@ -899,6 +902,7 @@ bool dispatch(const ParsedCommand& cmd, LibraryManager& libs, std::ostream& out,
     case CommandKind::Fields:
     case CommandKind::Info:
     case CommandKind::Type:
+    case CommandKind::Asm:
     case CommandKind::Libs:
     case CommandKind::LibInfo:
     case CommandKind::Symbols:

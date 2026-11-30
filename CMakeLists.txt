@@ -110,7 +110,7 @@ if(REPLXX_NATIVE_PLATFORM_SUPPORTED)
     target_sources(cpp_interp PRIVATE src/native_runtime.cpp)
   endif()
 endif()
-target_sources(cpp_interp PRIVATE ${REPLXX_NATIVE_SOURCE} src/editor_ui.cpp src/editor_input.cpp src/editor_call.cpp
+target_sources(cpp_interp PRIVATE ${REPLXX_NATIVE_SOURCE} src/assembly.cpp src/editor_ui.cpp src/editor_input.cpp src/editor_call.cpp
   src/definition_shadowing.cpp src/source_reload.cpp src/interpreter_symbols.cpp src/definition_generation.cpp)
 target_include_directories(cpp_interp PUBLIC src)
 target_include_directories(cpp_interp PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -220,7 +220,7 @@ if(REPLXX_EXAMPLE_BUILD_TESTS)
   add_dependencies(library_dependency_test ctk_direct_root ctk_nested_root ctk_retry_root)
   gtest_discover_tests(library_dependency_test)
 
-  add_executable(cpp_interpreter_test tests/cpp_interpreter_test.cpp tests/template_callables_test.cpp
+  add_executable(cpp_interpreter_test tests/cpp_interpreter_test.cpp tests/assembly_test.cpp tests/template_callables_test.cpp
     tests/toolchain_test.cpp
     tests/editor_context_test.cpp tests/editor_pch_test.cpp tests/editor_input_test.cpp tests/editor_call_test.cpp
     tests/expression_values_test.cpp tests/repl_options_session_test.cpp)

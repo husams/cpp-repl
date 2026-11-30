@@ -24,6 +24,7 @@ class ProjectCompilationDatabase;
 class NativeSymbolExports;
 class SourceReload;
 class EditorPchCache;
+class AssemblyCatalog;
 struct PreparedDefinitions;
 struct SourceCompileOptions;
 
@@ -125,6 +126,9 @@ class CppInterpreter {
   std::optional<std::string> symbol_info(const std::string& name, std::string& error);
   // Declared types only: no expression evaluation or JIT/native lookup.
   std::optional<std::string> symbol_type(const std::string& name, std::string& error);
+  // Disassemble emitted function bodies without calling them; names may select
+  // multiple overloads, while typed signatures and mangled names select one.
+  std::optional<std::string> symbol_assembly(const std::string& name, std::string& error);
   std::vector<std::string> symbol_names();
   // Define missing storage and publish it to the native loader before %lib.
   // Existing session/library definitions are never replaced.
@@ -193,6 +197,7 @@ class CppInterpreter {
   bool preparing_definitions_ = false;
   std::function<bool(clang::PartialTranslationUnit&)> check_generated_default_;
   llvm::orc::LLJIT& jit_;  // Owned by interp_'s incremental executor.
+  std::shared_ptr<AssemblyCatalog> assembly_;
   FunctionHooks hooks_;
   ReplOptions options_;
   std::vector<std::string> args_;  // the user's compiler flags, for completion
