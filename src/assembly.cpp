@@ -4,10 +4,12 @@
 
 #include <iomanip>
 #include <sstream>
+#include <vector>
 
 #include "cpp_interpreter.hpp"
 #include "cpp_symbols.hpp"
 #include "interpreter_symbols.hpp"
+#include "loaded_symbols.hpp"
 #include "runtime_inspection.hpp"
 #include "clang/Interpreter/Interpreter.h"
 #include "llvm-c/Disassembler.h"
@@ -75,6 +77,36 @@ std::uint64_t native_size(const std::string& name, std::uintptr_t address) {
   return found == sizes.end() ? 0 : found->second;
 }
 
+// LLVM passes the evaluated target (including the architecture-specific PC
+// adjustment) only for direct branches/calls. Use a plain identifier as a
+// placeholder: the MC printer quotes arbitrary strings containing spaces.
+constexpr char branch_marker[] = "__cpp_repl_branch_target";
+
+const char* branch_lookup(void* context, std::uint64_t value,
+                          std::uint64_t* type, std::uint64_t,
+                          const char** name) {
+  const bool branch = *type == LLVMDisassembler_ReferenceType_In_Branch;
+  *type = LLVMDisassembler_ReferenceType_InOut_None;
+  *name = nullptr;
+  if (!branch) return nullptr;
+  *static_cast<std::optional<std::uint64_t>*>(context) = value;
+  return branch_marker;
+}
+
+std::string branch_operand(std::uint64_t target, std::uintptr_t start,
+                           std::uint64_t size,
+                           const std::function<std::string(std::uint64_t)>& resolve) {
+  std::ostringstream operand;
+  operand << "0x" << std::hex << target << std::dec;
+  if (target >= start && target - start < size) {
+    operand << " <+" << target - start << '>';
+  } else {
+    const auto symbol = resolve(target);
+    if (!symbol.empty()) operand << " <" << symbol << '>';
+  }
+  return operand.str();
+}
+
 }  // namespace
 
 std::shared_ptr<AssemblyCatalog> AssemblyCatalog::attach(llvm::orc::LLJIT& jit) {
@@ -97,7 +129,8 @@ std::shared_ptr<AssemblyCatalog> AssemblyCatalog::attach(llvm::orc::LLJIT& jit) 
 }
 
 std::optional<std::string> AssemblyCatalog::disassemble(
-    const std::string& linker_name, std::uintptr_t address, std::string& error) const {
+    llvm::orc::LLJIT& jit, const std::string& linker_name,
+    std::uintptr_t address, std::string& error) const {
   std::uint64_t size = 0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -109,26 +142,89 @@ std::optional<std::string> AssemblyCatalog::disassemble(
     error = "function bounds unavailable for '" + linker_name + "'";
     return std::nullopt;
   }
+  // Resolve only exact symbol starts. For native images, dladdr can return a
+  // preceding unrelated symbol, so do not attach its name to an interior or
+  // unexported target. For JIT code, query only names in emitted objects, once
+  // per dump and only if a target cannot be resolved through the native loader.
+  std::optional<std::map<std::uint64_t, std::string>> jit_names;
+  const auto resolve = [&](std::uint64_t target) -> std::string {
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<void*>(static_cast<std::uintptr_t>(target)), &info)) {
+      if (info.dli_sname && reinterpret_cast<std::uintptr_t>(info.dli_saddr) == target)
+        return readable_symbol_name(info.dli_sname);
+      return {};
+    }
+    if (!jit_names) {
+      jit_names.emplace();
+      std::vector<std::string> emitted;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& item : sizes_) emitted.push_back(item.first);
+      }
+      llvm::orc::SymbolLookupSet names;
+      for (const auto& name : emitted)
+        names.add(jit.getExecutionSession().intern(name),
+                  llvm::orc::SymbolLookupFlags::WeaklyReferencedSymbol);
+      if (!names.empty()) {
+        const llvm::orc::JITDylibSearchOrder order{
+            {&jit.getMainJITDylib(), llvm::orc::JITDylibLookupFlags::MatchAllSymbols}};
+        auto symbols = jit.getExecutionSession().lookup(order, std::move(names));
+        if (symbols) {
+          for (const auto& item : *symbols) {
+            auto name = (*item.first).str();
+            const char prefix = jit.getDataLayout().getGlobalPrefix();
+            if (prefix && !name.empty() && name.front() == prefix) name.erase(0, 1);
+            jit_names->emplace(item.second.getAddress().getValue(), readable_symbol_name(name));
+          }
+        } else {
+          // Missing/stale/local object symbols must not prevent disassembly.
+          llvm::consumeError(symbols.takeError());
+        }
+      }
+    }
+    const auto found = jit_names->find(target);
+    return found == jit_names->end() ? std::string{} : found->second;
+  };
+  return detail::disassemble_bytes(reinterpret_cast<std::uint8_t*>(address), size,
+                                   address, resolve, error);
+}
+
+std::optional<std::string> detail::disassemble_bytes(
+    std::uint8_t* bytes, std::uint64_t size, std::uintptr_t address,
+    const std::function<std::string(std::uint64_t)>& resolve, std::string& error) {
   static std::once_flag init;
-  std::call_once(init, [] { llvm::InitializeNativeTargetDisassembler(); });
-  auto* decoder = LLVMCreateDisasmCPUFeatures(llvm::sys::getProcessTriple().c_str(),
-      llvm::sys::getHostCPUName().str().c_str(), "", nullptr, 0, nullptr, nullptr);
+  std::call_once(init, [] {
+    llvm::InitializeNativeTarget();
+    llvm::InitializeNativeTargetDisassembler();
+  });
+  std::optional<std::uint64_t> branch_target;
+  std::unique_ptr<void, decltype(&LLVMDisasmDispose)> decoder(
+      LLVMCreateDisasmCPUFeatures(llvm::sys::getProcessTriple().c_str(),
+          llvm::sys::getHostCPUName().str().c_str(), "", &branch_target, 0, nullptr, branch_lookup),
+      &LLVMDisasmDispose);
   if (!decoder) {
     error = "no disassembler for the current target";
     return std::nullopt;
   }
-  LLVMSetDisasmOptions(decoder, LLVMDisassembler_Option_PrintImmHex);
+  LLVMSetDisasmOptions(decoder.get(), LLVMDisassembler_Option_PrintImmHex);
   std::ostringstream out;
   out << "Address: 0x" << std::hex << address << std::dec
       << " (" << size << " bytes)\n";
-  auto* bytes = reinterpret_cast<std::uint8_t*>(address);
   for (std::uint64_t offset = 0; offset < size;) {
+    branch_target.reset();
     char instruction[1024]{};
-    auto length = LLVMDisasmInstruction(decoder, bytes + offset, size - offset,
+    auto length = LLVMDisasmInstruction(decoder.get(), bytes + offset, size - offset,
                                         address + offset, instruction, sizeof(instruction));
     out << "  0x" << std::hex << address + offset << " <+" << std::dec << offset << ">:";
     if (length) {
-      out << instruction << '\n';
+      std::string rendered(instruction);
+      if (branch_target) {
+        const auto pos = rendered.find(branch_marker);
+        if (pos != std::string::npos)
+          rendered.replace(pos, sizeof(branch_marker) - 1,
+                           branch_operand(*branch_target, address, size, resolve));
+      }
+      out << rendered << '\n';
     } else {
       out << "\t.byte 0x" << std::hex << std::setw(2) << std::setfill('0')
           << static_cast<unsigned>(bytes[offset]) << "\n";
@@ -136,7 +232,6 @@ std::optional<std::string> AssemblyCatalog::disassemble(
     }
     offset += length;
   }
-  LLVMDisasmDispose(decoder);
   return out.str();
 }
 
@@ -166,7 +261,7 @@ std::optional<std::string> CppInterpreter::symbol_assembly(
       continue;
     }
     std::string reason;
-    const auto result = assembly_->disassemble(jit_.mangle(code), address->getValue(), reason);
+    const auto result = assembly_->disassemble(jit_, jit_.mangle(code), address->getValue(), reason);
     if (result) { out << *result << '\n'; available = true; }
     else out << "  assembly unavailable: " << reason << "\n\n";
   }
