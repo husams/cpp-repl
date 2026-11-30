@@ -6,33 +6,36 @@
 #include "commands.hpp"
 #include "cpp_interpreter.hpp"
 #include "cpp_lexer.hpp"
+#include "editor_theme.hpp"
+#include "editor_diagnostic.hpp"
 #include "highlight_repl.hpp"
 
 namespace example {
 using replxx::Replxx;
 
 Replxx::Color semantic_color(SemanticKind kind) {
+  const Palette& colors = palette();
   switch (kind) {
   case SemanticKind::Type:
-    return Replxx::Color::BRIGHTCYAN;
+    return colors.sem_type;
   case SemanticKind::Namespace:
-    return Replxx::Color::BRIGHTBLUE;
+    return colors.sem_namespace;
   case SemanticKind::Function:
-    return Replxx::Color::BRIGHTGREEN;
+    return colors.sem_function;
   case SemanticKind::Method:
-    return Replxx::Color::GREEN;
+    return colors.sem_method;
   case SemanticKind::Field:
-    return Replxx::Color::CYAN;
+    return colors.sem_field;
   case SemanticKind::Parameter:
-    return Replxx::Color::YELLOW;
+    return colors.sem_parameter;
   case SemanticKind::EnumConstant:
-    return Replxx::Color::BRIGHTMAGENTA;
+    return colors.sem_enum_constant;
   case SemanticKind::Macro:
-    return Replxx::Color::BROWN;
+    return colors.sem_macro;
   case SemanticKind::Keyword:
-    return Replxx::Color::MAGENTA;
+    return colors.sem_keyword;
   case SemanticKind::Variable:
-    return Replxx::Color::LIGHTGRAY;
+    return colors.sem_variable;
   }
   return Replxx::Color::DEFAULT;
 }
@@ -56,8 +59,18 @@ void highlight_editor_input(CppInterpreter& cpp, const std::string& input,
       })) {
     return;
   }
-  const auto semantic = cpp.semantic_tokens(code);
-  for (const auto& token : semantic) {
+  // The worker analyses the text; until it has, only the lexical colors show.
+  const auto analysis = cpp.background_semantic_analysis(code);
+  if (!analysis) {
+    return;
+  }
+  auto diagnostics = analysis->diagnostics;
+  for (auto& diagnostic : diagnostics) {
+    diagnostic.begin += offset;
+    diagnostic.end += offset;
+  }
+  note_editor_diagnostics(input, std::move(diagnostics));
+  for (const auto& token : analysis->tokens) {
     // Semantic recovery must never paint comments, strings, escapes or brackets.
     const auto found =
         std::lower_bound(lexical.tokens.begin(), lexical.tokens.end(), token.begin,
@@ -72,5 +85,6 @@ void highlight_editor_input(CppInterpreter& cpp, const std::string& input,
       colors[i] = semantic_color(token.kind);
     }
   }
+  apply_editor_diagnostic_style(input, colors);
 }
 } // namespace example

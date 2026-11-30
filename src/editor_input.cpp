@@ -270,11 +270,16 @@ bool incomplete_at_cursor(std::string_view code, std::size_t cursor_byte) {
     break;
   }
 
-  if (cursor_byte < code.size() && code[cursor_byte] == '}') {
+  // Only whitespace (including the line break of the editor's own "{\n  |\n}"
+  // layout) between the cursor and a block's closing brace: keep editing.
+  std::size_t brace = cursor_byte;
+  while (brace < code.size() && std::isspace(static_cast<unsigned char>(code[brace])) != 0) {
+    ++brace;
+  }
+  if (brace < code.size() && code[brace] == '}') {
     const auto lexed = lex_cpp(code);
     for (const auto& token : lexed.tokens) {
-      if (token.begin == cursor_byte && token.kind == TokenKind::Bracket &&
-          code[token.begin] == '}') {
+      if (token.begin == brace && token.kind == TokenKind::Bracket && code[token.begin] == '}') {
         return true;
       }
     }

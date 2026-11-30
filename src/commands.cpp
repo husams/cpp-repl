@@ -10,6 +10,8 @@
 #include <utility>
 
 #include "cpp_lexer.hpp"
+#include "editor_options.hpp"
+#include "help.hpp"
 #include "inspection_output.hpp"
 #include "llvm/Demangle/Demangle.h"
 
@@ -74,6 +76,35 @@ void parse_paths(std::string_view text, ParsedCommand& cmd) {
       return;
     }
     pos = skip_blank(text, pos);
+  }
+}
+
+// add := "%add" { path | option }; an unquoted word starting with "--" is an option.
+void parse_add(std::string_view text, ParsedCommand& cmd) {
+  parse_paths(text, cmd);
+  if (!cmd.error.empty()) return;
+  auto words = std::move(cmd.paths);
+  cmd.paths.clear();
+  for (std::size_t i = 0; i < words.size(); ++i) {
+    const auto& word = words[i];
+    const bool quoted = word.span.begin < text.size() && text[word.span.begin] == '"';
+    if (quoted || word.value.compare(0, 2, "--") != 0) {
+      cmd.paths.push_back(word);
+    } else if (word.value == "--exclude") {
+      if (++i == words.size()) {
+        set_error(cmd, "missing regex after --exclude", word.span);
+        return;
+      }
+      cmd.add_exclude = words[i];
+    } else if (word.value == "--recursive" || word.value == "--from-db" ||
+               word.value == "--dry-run" || word.value == "--keep-going" ||
+               word.value == "--verbose" || word.value == "--with-main" ||
+               word.value == "--no-probe") {
+      cmd.add_flags.push_back(word);
+    } else {
+      set_error(cmd, "unknown option: " + word.value, word.span);
+      return;
+    }
   }
 }
 
@@ -322,8 +353,30 @@ void parse_symbol_filters(std::string_view text, ParsedCommand& cmd) {
       pos = skip_blank(text, end);
       continue;
     }
+    if (flag == "max") {
+      if (cmd.symbol_limit) {
+        set_error(cmd, "duplicate max option", {begin, end});
+        return;
+      }
+      pos = skip_blank(text, end);
+      auto stop = text.find_first_of(kBlank, pos);
+      if (stop == std::string_view::npos) stop = text.size();
+      const auto count = text.substr(pos, stop - pos);
+      if (count.empty()) {
+        set_error(cmd, "missing count after max", {begin, end});
+        return;
+      }
+      if (count != "all" && count.find_first_not_of("0123456789") != std::string_view::npos) {
+        set_error(cmd, "expected a count or all after max", {pos, stop});
+        return;
+      }
+      cmd.symbol_limit = Operand{std::string(count), {pos, stop}};
+      pos = skip_blank(text, stop);
+      continue;
+    }
     if (flag != "lib" && flag != "name") {
-      set_error(cmd, "expected all, undefined, lib <regex> or name <regex>", {begin, end});
+      set_error(cmd, "expected all, undefined, lib <regex>, name <regex> or max <count|all>",
+                {begin, end});
       return;
     }
     auto& filter = flag == "lib" ? cmd.library_regex : cmd.name_regex;
@@ -372,7 +425,7 @@ void parse_session_option(std::string_view text, ParsedCommand& cmd) {
   cmd.option_name = std::string(text.substr(name_begin, pos - name_begin));
   if (std::find(repl_option_names.begin(), repl_option_names.end(), cmd.option_name) ==
       repl_option_names.end()) {
-    set_error(cmd, "unknown option '" + cmd.option_name + "'", {name_begin, pos});
+    set_error(cmd, unknown_option_message(cmd.option_name), {name_begin, pos});
     return;
   }
   pos = skip_blank(text, pos);
@@ -383,7 +436,7 @@ void parse_session_option(std::string_view text, ParsedCommand& cmd) {
   cmd.option_equals = Span{pos, pos + 1};
   pos = skip_blank(text, pos + 1);
   if (pos == text.size()) {
-    set_error(cmd, "missing boolean value", {pos, pos});
+    set_error(cmd, "missing value", {pos, pos});
     return;
   }
   const auto value_begin = pos;
@@ -392,14 +445,58 @@ void parse_session_option(std::string_view text, ParsedCommand& cmd) {
   }
   cmd.option_value =
       Operand{std::string(text.substr(value_begin, pos - value_begin)), {value_begin, pos}};
-  if (cmd.option_value->value != "true" && cmd.option_value->value != "false") {
-    set_error(cmd, "expected true or false", cmd.option_value->span);
+  if (const auto problem = option_value_error(cmd.option_name, cmd.option_value->value);
+      !problem.empty()) {
+    set_error(cmd, problem, cmd.option_value->span);
     return;
   }
   pos = skip_blank(text, pos);
   if (pos < text.size()) {
     set_error(cmd, "%set takes one option assignment", {pos, text.size()});
   }
+}
+
+// %help [command], %history [number | all], %undo [number]: at most one word.
+void parse_optional_word(std::string_view text, ParsedCommand& cmd) {
+  if (cmd.arg_begin == text.size()) return;
+  auto end = text.find_first_of(kBlank, cmd.arg_begin);
+  if (end == std::string_view::npos) end = text.size();
+  cmd.symbol = Operand{std::string(text.substr(cmd.arg_begin, end - cmd.arg_begin)),
+                       {cmd.arg_begin, end}};
+  if (skip_blank(text, end) < text.size()) {
+    set_error(cmd, cmd.name + " takes at most one argument",
+              {skip_blank(text, end), text.find_last_not_of(kBlank) + 1});
+    return;
+  }
+  const std::string& word = cmd.symbol->value;
+  const bool number = std::all_of(word.begin(), word.end(),
+                                  [](char c) { return c >= '0' && c <= '9'; });
+  if (cmd.kind == CommandKind::Undo && (!number || word.size() > 6))
+    set_error(cmd, "expected a count", cmd.symbol->span);
+  if (cmd.kind == CommandKind::History && word != "all" && (!number || word.size() > 6))
+    set_error(cmd, "expected a count or 'all'", cmd.symbol->span);
+}
+
+// %save path [--force]
+void parse_save(std::string_view text, ParsedCommand& cmd) {
+  parse_paths(text, cmd);
+  if (!cmd.error.empty()) return;
+  if (cmd.paths.empty() || cmd.paths.size() > 2 ||
+      (cmd.paths.size() == 2 && cmd.paths[1].value != "--force"))
+    set_error(cmd, "expected one script filename and optionally --force",
+              {cmd.arg_begin, text.size()});
+}
+
+// time := "%time" input: the rest of the text is C++ (or a command).
+void parse_time(std::string_view text, ParsedCommand& cmd) {
+  if (cmd.arg_begin == text.size()) {
+    set_error(cmd, "missing input to time", {text.size(), text.size()});
+    return;
+  }
+  const auto end = text.find_last_not_of(kBlank) + 1;
+  cmd.code = Operand{std::string(text.substr(cmd.arg_begin, end - cmd.arg_begin)),
+                     {cmd.arg_begin, end}};
+  cmd.incomplete = is_incomplete(cmd.code->value);
 }
 
 void parse_inspection_operand(std::string_view text, ParsedCommand& cmd, bool required,
@@ -527,9 +624,11 @@ const std::vector<CommandInfo>& command_table() {
       {"%paths", CommandKind::Paths, "", "show library search paths and loader settings"},
       {"%add-path", CommandKind::AddPath, " <path[:path...]>",
        "add library search directories, separated by ':'"},
-      {"%add", CommandKind::Add, " [path ...]",
-       "parse and run C++ files using compile_commands.json (no argument: list "
-       "added files)"},
+      {"%add", CommandKind::Add,
+       " [file|dir|glob ...] [--recursive] [--exclude <regex>] [--from-db] [--dry-run] "
+       "[--keep-going] [--verbose] [--with-main] [--no-probe]",
+       "parse and run C++ files using compile_commands.json; several files, "
+       "directories and globs load together as one batch (no argument: list added files)"},
       {"%source", CommandKind::Source, " <file.repl>",
        "run a REPL script in the current session"},
       {"%edit", CommandKind::Edit, "",
@@ -544,8 +643,8 @@ const std::vector<CommandInfo>& command_table() {
        "replace global or file compile flags (no flags: clear)"},
       {"%use-compile-opts", CommandKind::UseCompileOpts, " <file>",
        "use a file's effective compile options as the session defaults"},
-      {"%set", CommandKind::Set, " <option> = <true|false>",
-       "set a session option (print_values or keep_hints)"},
+      {"%set", CommandKind::Set, " <option> = <value>",
+       "set a session option (see %help set for names)"},
       {"%class", CommandKind::Class, " [name]",
        "show a class's members and layout (no argument: list classes)"},
       {"%methods", CommandKind::Methods,
@@ -562,6 +661,10 @@ const std::vector<CommandInfo>& command_table() {
        "print a symbol's declared type (functions: (parameters) -> result)"},
       {"%asm", CommandKind::Asm, " <symbol>",
        "dump assembly for a function or method (name, signature or mangled name)"},
+      {"%ir", CommandKind::Ir, " <symbol>",
+       "print the LLVM IR of a function or method (name, signature or mangled name)"},
+      {"%ast", CommandKind::Ast, " <symbol>",
+       "dump the Clang AST of a function, method, class, variable or alias"},
       {"!", CommandKind::Shell, " <shell-command>",
        "run one shell line and print stdout and stderr"},
       {"%demangle", CommandKind::Demangle, " <symbol>",
@@ -577,8 +680,9 @@ const std::vector<CommandInfo>& command_table() {
        "resolve and execute the prepared source and definitions together"},
       {"%cancel-defines", CommandKind::CancelDefines, "",
        "discard unexecuted prepared source and definitions"},
-      {"%symbols", CommandKind::Symbols, " [all] [undefined] [lib <regex>] [name <regex>]",
-       "list loaded symbol names (all includes system libraries)"},
+      {"%symbols", CommandKind::Symbols,
+       " [all] [undefined] [lib <regex>] [name <regex>] [max <count|all>]",
+       "list loaded symbol names (all includes system libraries; 1000 shown unless max)"},
       {"%mock", CommandKind::Mock, " <signature> [in <caller>] cpp`<body>`",
        "replace a function or method body"},
       {"%pre", CommandKind::Pre, " <signature> [in <caller>] cpp`<body>`",
@@ -587,10 +691,26 @@ const std::vector<CommandInfo>& command_table() {
        "run after a call (result is available)"},
       {"%restore", CommandKind::Restore, " [signature [in <caller>]]",
        "remove mocks and hooks (no argument: restore the whole session)"},
+      {"%try", CommandKind::Try, " <C++ code>",
+       "run C++ in a forked child: a crash or its side effects never reach the session"},
       {"%hooks", CommandKind::Hooks, "",
        "list active mocks and hooks with signatures and C++ bodies"},
+      {"%history", CommandKind::History, " [n|all]",
+       "list the accepted inputs of this session (default: the last 20)"},
+      {"%save", CommandKind::Save, " <file.repl> [--force]",
+       "write the accepted inputs as a script that %source can replay"},
+      {"%restore-session", CommandKind::RestoreSession, "",
+       "replay the inputs of an interrupted session in this directory"},
+      {"%undo", CommandKind::Undo, " [n]",
+       "remove the declarations of the last n accepted C++ inputs (default 1)"},
+      {"%reset", CommandKind::Reset, "",
+       "restart cpp-repl with an empty session (terminal only)"},
+      {"%vars", CommandKind::Vars, "", "list the variables defined in this session"},
+      {"%time", CommandKind::Time, " <input>",
+       "run C++ and print the elapsed time, including compilation"},
       {"%clear", CommandKind::Clear, "", "clear the screen"},
-      {"%help", CommandKind::Help, "", "show this help"},
+      {"%help", CommandKind::Help, " [command]",
+       "show the commands by topic, or the grammar and an example of one"},
       {"%quit", CommandKind::Quit, "", "exit the REPL"},
   };
   return kTable;
@@ -608,6 +728,34 @@ std::vector<std::string> command_names() {
   for (const CommandInfo& c : command_table()) names.emplace_back(c.name);
   return names;
 }
+
+namespace {
+
+// Symbol queries and regex filters reach std::regex, whose compiler recurses
+// once per pattern character: 120,000 characters overflow the stack. No real
+// symbol or library filter comes near this. %demangle never builds a regex.
+constexpr std::size_t kMaxPatternLength = 16384;
+
+void check_pattern_lengths(ParsedCommand& cmd) {
+  if (!cmd.error.empty() || cmd.kind == CommandKind::Demangle) return;
+  const std::pair<const std::optional<Operand>*, const char*> patterns[] = {
+      {&cmd.symbol, "symbol or library name"},
+      {&cmd.library_regex, "library regex"},
+      {&cmd.name_regex, "name regex"}};
+  for (const auto& [operand, what] : patterns) {
+    if (*operand && (*operand)->value.size() > kMaxPatternLength) {
+      set_error(cmd,
+                std::string(what) + " is too long (" +
+                    std::to_string((*operand)->value.size()) +
+                    " characters; the limit is " +
+                    std::to_string(kMaxPatternLength) + ")",
+                (*operand)->span);
+      return;
+    }
+  }
+}
+
+}  // namespace
 
 ParsedCommand parse_command(std::string_view text, bool allow_shell) {
   ParsedCommand cmd;
@@ -704,7 +852,7 @@ ParsedCommand parse_command(std::string_view text, bool allow_shell) {
     case CommandKind::Shell:
       break;
     case CommandKind::Unknown:
-      set_error(cmd, "unknown command '" + cmd.name + "' (try %help)", {start, end});
+      set_error(cmd, unknown_command_message(cmd.name), {start, end});
       break;
     case CommandKind::Lib:
       parse_paths(text, cmd);
@@ -713,6 +861,8 @@ ParsedCommand parse_command(std::string_view text, bool allow_shell) {
       parse_add_path(text, cmd);
       break;
     case CommandKind::Add:
+      parse_add(text, cmd);
+      break;
     case CommandKind::Reload:
       parse_paths(text, cmd);
       break;
@@ -744,6 +894,8 @@ ParsedCommand parse_command(std::string_view text, bool allow_shell) {
     case CommandKind::Info:
     case CommandKind::Type:
     case CommandKind::Asm:
+    case CommandKind::Ir:
+    case CommandKind::Ast:
     case CommandKind::Demangle:
     case CommandKind::LibInfo:
       parse_inspection_operand(text, cmd, true, cmd.arg_begin);
@@ -776,13 +928,30 @@ ParsedCommand parse_command(std::string_view text, bool allow_shell) {
       }
       break;
     }
+    case CommandKind::Help:
+    case CommandKind::History:
+    case CommandKind::Undo:
+      parse_optional_word(text, cmd);
+      break;
+    case CommandKind::Save:
+      parse_save(text, cmd);
+      break;
+    case CommandKind::Time:
+      parse_time(text, cmd);
+      break;
+    case CommandKind::Try:
+      cmd.code = Operand{std::string(text.substr(cmd.arg_begin)), {cmd.arg_begin, text.size()}};
+      if (cmd.code->value.empty()) set_error(cmd, "missing C++ code", {text.size(), text.size()});
+      break;
     case CommandKind::Hooks:
     case CommandKind::CommitDefines:
     case CommandKind::CancelDefines:
     case CommandKind::Paths:
     case CommandKind::Edit:
     case CommandKind::Clear:
-    case CommandKind::Help:
+    case CommandKind::RestoreSession:
+    case CommandKind::Reset:
+    case CommandKind::Vars:
     case CommandKind::Quit:
       if (cmd.arg_begin < text.size()) {
         set_error(cmd, cmd.name + " takes no arguments",
@@ -790,6 +959,7 @@ ParsedCommand parse_command(std::string_view text, bool allow_shell) {
       }
       break;
   }
+  check_pattern_lengths(cmd);
   return cmd;
 }
 
@@ -844,28 +1014,8 @@ bool dispatch(const ParsedCommand& cmd, LibraryManager& libs, std::ostream& out,
       break;
     }
     case CommandKind::Help: {
-      std::size_t width = 0;
-      for (const CommandInfo& c : command_table()) {
-        width = std::max(width, std::string(c.name).size() + std::string(c.usage).size());
-      }
-      out << "Commands:\n";
-      for (const CommandInfo& c : command_table()) {
-        out << "  " << std::left << std::setw(static_cast<int>(width + 2))
-            << (std::string(c.name) + c.usage) << c.description << '\n';
-      }
-      out << "Other input is C++; expression values print by default. "
-             "%set print_values = false disables automatic output.\n"
-             "Incomplete C++ continues on the next line, including blank lines; "
-             "Ctrl+C cancels it.\n"
-             "Hooks accept multiline cpp`...` blocks; an empty body clears a hook.\n"
-             "Most command arguments accept multiline ``shell script`` blocks; "
-             "stdout replaces each block before the command runs. %set and "
-             "$option never run shell substitutions.\n"
-             "Order: pre, mock/original, post; arguments are named in the signature, "
-             "methods use self/this, post uses result.\n"
-             "Keys: Tab complete, Ctrl+J newline, Ctrl+L clear screen, "
-             "Ctrl+C cancel, Ctrl+D exit\n"
-             "Overload menu: Up/Down select, Tab accept, Escape close.\n";
+      const bool shown = write_help(out, cmd.symbol ? cmd.symbol->value : "");
+      if (ok && !shown) *ok = false;
       break;
     }
     case CommandKind::AddPath:
@@ -907,6 +1057,8 @@ bool dispatch(const ParsedCommand& cmd, LibraryManager& libs, std::ostream& out,
     case CommandKind::Info:
     case CommandKind::Type:
     case CommandKind::Asm:
+    case CommandKind::Ir:
+    case CommandKind::Ast:
     case CommandKind::Libs:
     case CommandKind::LibInfo:
     case CommandKind::Symbols:
@@ -914,7 +1066,15 @@ bool dispatch(const ParsedCommand& cmd, LibraryManager& libs, std::ostream& out,
     case CommandKind::Pre:
     case CommandKind::Post:
     case CommandKind::Restore:
+    case CommandKind::Try:
     case CommandKind::Hooks:
+    case CommandKind::History:  // session commands are run by execute_command()
+    case CommandKind::Save:
+    case CommandKind::RestoreSession:
+    case CommandKind::Undo:
+    case CommandKind::Reset:
+    case CommandKind::Vars:
+    case CommandKind::Time:
     case CommandKind::Unknown:  // always carries an error, handled above
       break;
   }

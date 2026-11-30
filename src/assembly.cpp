@@ -3,14 +3,19 @@
 #include <dlfcn.h>
 
 #include <iomanip>
+#include <mutex>
+#include <optional>
 #include <sstream>
+#include <unordered_map>
 #include <vector>
 
 #include "cpp_interpreter.hpp"
+#include "file_stamp.hpp"
 #include "cpp_symbols.hpp"
 #include "interpreter_symbols.hpp"
 #include "loaded_symbols.hpp"
 #include "runtime_inspection.hpp"
+#include "clang/Frontend/CompilerInstance.h"
 #include "clang/Interpreter/Interpreter.h"
 #include "llvm-c/Disassembler.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
@@ -56,10 +61,29 @@ std::map<std::string, std::uint64_t> function_sizes(
   return result;
 }
 
+// Function sizes of the image last asked about. Computing them reads the whole
+// symbol table, so keep the result for repeated listings of one library; it is
+// recomputed when the file's identity, size or modification time changes.
+struct NativeSizes {
+  std::string path;
+  std::optional<FileStamp> stamp;
+  std::unordered_map<std::string, std::uint64_t> sizes;
+};
+
 std::uint64_t native_size(const std::string& name, std::uintptr_t address) {
   Dl_info info{};
   if (!dladdr(reinterpret_cast<void*>(address), &info) || !info.dli_fname)
     return 0;
+  static std::mutex mutex;
+  static NativeSizes cached;
+  const auto stamp = stat_file(info.dli_fname);
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (stamp && cached.path == info.dli_fname && cached.stamp == stamp) {
+      const auto found = cached.sizes.find(name);
+      return found == cached.sizes.end() ? 0 : found->second;
+    }
+  }
   auto binary = llvm::object::createBinary(info.dli_fname);
   if (!binary) { llvm::consumeError(binary.takeError()); return 0; }
   auto* object = llvm::dyn_cast<llvm::object::ObjectFile>(binary->getBinary());
@@ -74,7 +98,15 @@ std::uint64_t native_size(const std::string& name, std::uintptr_t address) {
   if (!object) return 0;
   const auto sizes = function_sizes(*object);
   const auto found = sizes.find(name);
-  return found == sizes.end() ? 0 : found->second;
+  const auto result = found == sizes.end() ? 0 : found->second;
+  if (stamp) {
+    std::lock_guard<std::mutex> lock(mutex);
+    cached.path = info.dli_fname;
+    cached.stamp = stamp;
+    cached.sizes.clear();
+    cached.sizes.insert(sizes.begin(), sizes.end());
+  }
+  return result;
 }
 
 // LLVM passes the evaluated target (including the architecture-specific PC
@@ -238,7 +270,8 @@ std::optional<std::string> detail::disassemble_bytes(
 std::optional<std::string> CppInterpreter::symbol_assembly(
     const std::string& name, std::string& error) {
   error.clear();
-  auto symbols = describe_symbols(interp_->getASTContext(), name);
+  auto symbols = describe_symbols(interp_->getASTContext(), name,
+                                  &interp_->getCompilerInstance()->getSema());
   if (symbols.empty()) symbols = native_symbol_details(name);
   if (symbols.empty()) {
     error = "no function or method named '" + name + "'";

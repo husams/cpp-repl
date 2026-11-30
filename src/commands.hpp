@@ -18,17 +18,22 @@ namespace example {
 //
 // clang-format off
 //   command   := lib | libs | libinfo | paths | add-path | add | reload | class | methods | fields | info
-//              | type | asm | shell | symbols | demangle | define | hook | hooks | restore | compile-opts
+//              | type | asm | ir | ast | shell | symbols | demangle | define | hook | hooks | restore | compile-opts
 //              | add-compile-opt | set-compile-opts | use-compile-opts | edit | set | clear | help | quit
-//   set       := "%set" option "=" ("true" | "false")
-//   option    := "print_values" | "keep_hints"
+//              | history | save | restore-session | undo | reset | vars | time
+//   set       := "%set" option "=" value
+//   option    := "print_values" | "keep_hints" | "theme" | "hint_delay"
+//              | "print_depth" | "print_elements" | "pager" | "history_size"
+//   value     := "true" | "false" | "dark" | "light" | "none" | "auto" | "off" | number
 //   query     := "$" option
 //   lib       := "%lib" { path }                 zero or more paths
 //   libs      := "%libs" [ "all" ] [ regex ]     loaded library names only
 //   paths     := "%paths"                       current library search paths
 //   libinfo   := "%libinfo" library              name, path or regex
 //   add-path  := "%add-path" path { ":" path }   blanks around ':' allowed
-//   add       := "%add" { path }                 zero or more source files
+//   add       := "%add" { path | option }        files, directories or globs
+//   option    := "--recursive" | "--from-db" | "--dry-run" | "--keep-going"
+//              | "--verbose" | "--with-main" | "--no-probe" | "--exclude" regex
 //   source    := "%source" path
 //   edit      := "%edit"                        edit new C++ input with $EDITOR
 //   reload    := "%reload" { path }              no argument: reload all
@@ -45,6 +50,8 @@ namespace example {
 //   info      := "%info" symbol                  qualified or mangled name
 //   type      := "%type" symbol                  print the declared type
 //   asm       := "%asm" symbol                   disassemble a function or method
+//   ir        := "%ir" symbol                    LLVM IR of a function or method
+//   ast       := "%ast" symbol                   Clang AST dump of a declaration
 //   shell     := "!" shell-command               one physical line, /bin/sh -c
 //   demangle  := "%demangle" symbol              mangled or plain name
 //   define    := "%define" (symbol | signature) "cpp`" (initializer | body) "`"
@@ -53,10 +60,18 @@ namespace example {
 //   commit    := "%commit-defines"
 //   cancel    := "%cancel-defines"
 //   symbols   := "%symbols" [ "all" ] [ "undefined" ] [ "lib" regex ] [ "name" regex ]
+//                [ "max" (count | "all") ]
 //   hook      := ("%mock" | "%pre" | "%post") signature [ "in" signature ] "cpp`" body "`"
 //   restore   := "%restore" [ signature [ "in" signature ] ]
 //   hooks     := "%hooks"
-//   help      := "%help"
+//   help      := "%help" [ command ]            command := name with or without '%'
+//   history   := "%history" [ number | "all" ]   accepted inputs of this session
+//   save      := "%save" path [ "--force" ]      accepted inputs as a .repl script
+//   restore-session := "%restore-session"        replay an interrupted session
+//   undo      := "%undo" [ number ]              remove the last accepted input(s)
+//   reset     := "%reset"                        restart with an empty session
+//   vars      := "%vars"                         list session variables
+//   time      := "%time" input                   run C++ and print the elapsed time
 //   clear     := "%clear"
 //   quit      := "%quit"
 //   Most command arguments may contain ``shell script`` substitutions, including
@@ -88,6 +103,8 @@ enum class CommandKind {
   Info,
   Type,
   Asm,
+  Ir,
+  Ast,
   Shell,
   Demangle,
   DefineVariable,
@@ -100,7 +117,15 @@ enum class CommandKind {
   Pre,
   Post,
   Restore,
+  Try,
   Hooks,
+  History,
+  Save,
+  RestoreSession,
+  Undo,
+  Reset,
+  Vars,
+  Time,
   Clear,
   Help,
   Quit,
@@ -138,6 +163,8 @@ struct ParsedCommand {
   std::size_t name_end = 0;
   std::size_t arg_begin = 0;  // text.size() when there is no argument
   std::vector<Operand> paths;         // %lib / %add-path / %add operands
+  std::vector<Operand> add_flags;     // %add --recursive and the other plain options
+  std::optional<Operand> add_exclude;  // %add --exclude regex
   std::vector<Operand> compile_flags;  // shell-quoted compiler flags and values
   std::vector<Span> separators;       // the ':' between %add-path operands
   std::optional<Operand> class_name;  // %class operand
@@ -149,6 +176,7 @@ struct ParsedCommand {
   std::optional<Operand> name_regex;     // %symbols name
   std::optional<Span> all_symbols;       // %symbols all (include system libraries)
   std::optional<Span> undefined_symbols; // %symbols undefined (unresolved only)
+  std::optional<Operand> symbol_limit;   // %symbols max <count|all>
   std::optional<Span> all_libraries;     // %libs all (include system libraries)
   std::optional<Operand> signature;   // %mock / %pre / %post / %restore target
   std::optional<Operand> caller;      // optional direct caller after "in"
@@ -160,7 +188,7 @@ struct ParsedCommand {
   std::optional<Operand> option_value;  // boolean value for %set
   std::optional<Span> option_equals;    // '=' in a %set assignment
   std::vector<Operand> shell_commands;  // deferred ``...`` blocks; spans include delimiters
-  std::string original_text;           // retained only for shell substitution
+  std::string original_text;           // retained for shell substitution; the expanded text after it
   bool incomplete = false;            // an open cpp` or `` block
   // First grammar violation; empty when the command is well formed.
   std::string error;

@@ -111,7 +111,7 @@ with tempfile.TemporaryDirectory() as cwd:
           "snippet_zero() -> int" in plain(out["zero_hint"]) and
           "<placeholder>" not in plain(out["zero_hint"]))
     check("snippet session exits normally", status == 0)
-    history = Path(cwd) / ".replxx_history"
+    history = Path(cwd) / ".local/state/cpp-repl/history"
     if history.exists():
         saved = history.read_text()
         check("display labels stay out of history",

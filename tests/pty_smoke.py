@@ -25,6 +25,9 @@ def session(binary, cwd, steps, home=None, args=()):
         os.environ["TERM"] = "xterm-256color"
         # Keep the user's actual ~/.cpp-repl out of test sessions.
         os.environ["HOME"] = home if home is not None else cwd
+        # History and session journals live under $XDG_STATE_HOME (default
+        # $HOME/.local/state); keep them inside the test's own home.
+        os.environ.pop("XDG_STATE_HOME", None)
         os.execv(binary, [binary, *args])
 
     # Reads until the output goes quiet; with `wait`, first until the next
@@ -216,8 +219,13 @@ def main():
             "error" not in plain(out["class_close"]) and "(int) 4" in plain(out["class_call"]))
         check("Ctrl+C cancels an incomplete block", b"^C" in out["ctrl_c"] and "error" not in plain(out["ctrl_c"]))
         check("%quit exits with status 0", status == 0)
-        with open(os.path.join(cwd, ".replxx_history"), encoding="utf8") as f:
-            check("multi-line entry preserves blank lines in history", "int twice(int x) {\x17\x17    \x17return x * 2; }" in f.read())  # replxx stores newlines as 0x17
+        with open(os.path.join(cwd, ".local", "state", "cpp-repl", "history"), encoding="utf8") as f:
+            # replxx stores newlines as 0x17. The editor indents continuation lines, so
+            # the blank lines hold indentation; they must still be there, in order.
+            entry = f.read().split("int twice(int x) {", 1)[1].split("\n", 1)[0].split("\x17")
+            check("multi-line entry preserves blank lines in history",
+                  len(entry) >= 4 and entry[1].strip() == "" and entry[2].strip() == "" and
+                  entry[2].endswith("    ") and "return x * 2; " in entry[3])
 
         out, status = session(
             binary,
@@ -233,7 +241,7 @@ def main():
                 ("enter4", b"\r", True),
                 ("trailing", b"%add-path /tmp:"),
                 ("enter5", b"\r", True),
-                ("extra", b"%help me"),
+                ("extra", b"%paths me"),
                 ("enter6", b"\r", True),
                 ("ctrl_d", b"\x04"),
             ],
@@ -249,7 +257,7 @@ def main():
         check("':' separator is yellow", re.search(rb"\x1b\[[0-9;]*[39]3m:", out["pathlist"]) is not None)
         check("dangling ':' is bright red", re.search(rb"\x1b\[[0-9;]*91m:", out["trailing"]) is not None)
         check("dangling ':' is rejected with usage", "usage: %add-path" in plain(out["enter5"]))
-        check("argument to %help is bright red", re.search(rb"\x1b\[[0-9;]*91mme", out["extra"]) is not None)
+        check("argument to a command without arguments is bright red", re.search(rb"\x1b\[[0-9;]*91mme", out["extra"]) is not None)
         check("Ctrl+D exits with status 0", status == 0)
 
         out, status = session(

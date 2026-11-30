@@ -4,10 +4,13 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
+#include <ctime>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <sstream>
 #include <system_error>
 #include <utility>
@@ -31,6 +34,9 @@
 #include <llvm/Support/raw_ostream.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include "file_stamp.hpp"
+#include "pch_cache_limits.hpp"
 
 namespace fs = std::filesystem;
 
@@ -171,6 +177,68 @@ std::string file_stamp(const std::string& path) {
 #endif
 }
 
+// Manifest lines are "pch\t<hash>[\t<stamp>\t<verified>]" and
+// "<path>\t<digest>[\t<stamp>]". A stamp (see FileStamp) and the time of the
+// full validation that recorded it let a later start skip reading and hashing
+// a file that has not changed since, as Clang does with its own input files.
+std::vector<std::string> split_tabs(const std::string& line) {
+  std::vector<std::string> fields;
+  std::size_t begin = 0;
+  for (;;) {
+    const auto tab = line.find('\t', begin);
+    fields.push_back(line.substr(begin, tab == std::string::npos ? tab : tab - begin));
+    if (tab == std::string::npos) return fields;
+    begin = tab + 1;
+  }
+}
+
+struct ManifestEntry {
+  std::string digest;
+  std::string stamp;
+};
+
+// Replace the manifest with one carrying fresh stamps. Best effort: a cache
+// that cannot be rewritten is merely validated by hashing again next time.
+void write_manifest(const fs::path& manifest_path, const std::string& pch_hash,
+                    const std::string& pch_stamp, std::int64_t verified_at,
+                    const std::map<std::string, ManifestEntry>& dependencies) {
+  const auto temporary = manifest_path.parent_path() /
+                         (manifest_path.stem().string() + "." + unique_suffix() + ".tmp.manifest");
+  {
+    std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+    out << "pch\t" << pch_hash;
+    if (!pch_stamp.empty()) out << '\t' << pch_stamp << '\t' << verified_at;
+    out << '\n';
+    for (const auto& [path, entry] : dependencies) {
+      out << path << '\t' << entry.digest;
+      if (!entry.stamp.empty()) out << '\t' << entry.stamp;
+      out << '\n';
+    }
+    if (!out) {
+      std::error_code ignored;
+      fs::remove(temporary, ignored);
+      return;
+    }
+  }
+  std::error_code error;
+  fs::rename(temporary, manifest_path, error);
+  if (error) fs::remove(temporary, error);
+}
+
+// A session keeps using its PCH for as long as it runs. Mark the cache entry as
+// in use now and then, so another process trimming the cache does not remove it.
+void keep_entry_alive(const std::string& pch_path) {
+  static std::chrono::steady_clock::time_point last;
+  const auto now = std::chrono::steady_clock::now();
+  if (last.time_since_epoch().count() != 0 && now - last < std::chrono::seconds(60)) {
+    return;
+  }
+  last = now;
+  if (pch_path.size() > 4 && pch_path.compare(pch_path.size() - 4, 4, ".pch") == 0) {
+    touch_file(pch_path.substr(0, pch_path.size() - 4) + ".deps");
+  }
+}
+
 std::map<std::string, std::string> loaded_file_hashes(clang::SourceManager& source_manager) {
   std::map<std::string, std::string> result;
   for (auto it = source_manager.fileinfo_begin(); it != source_manager.fileinfo_end(); ++it) {
@@ -216,6 +284,9 @@ protected:
 
 void EditorPchCache::observe_input(const std::string& code, const std::vector<std::string>& args,
                                    bool success, clang::CompilerInstance* session) {
+  if (active_) {
+    keep_entry_alive(cache_path_);
+  }
   if (!observing_) {
     return;
   }
@@ -495,21 +566,58 @@ bool EditorPchCache::prepare(clang::CompilerInstance& compiler,
   bool cache_valid = fs::is_regular_file(pch_path, fs_error) && !fs_error;
   fs_error.clear();
   std::map<std::string, std::string> cached_dependencies;
+  // Files whose stamp matches the one recorded by an earlier full validation
+  // are accepted without being read; anything else is hashed as before. Stamps
+  // are taken before a file is read, so a change during the read is never
+  // hidden behind a fresh stamp.
+  const auto validation_start = std::chrono::system_clock::now();
+  std::int64_t verified_at = 0;
+  bool all_stamps_trusted = true;
+  std::string pch_stamp_text;
+  std::map<std::string, ManifestEntry> verified_dependencies;
+  const auto stamp_trusted = [&](const std::string& path, const std::string& recorded) {
+    if (recorded.empty() || verified_at == 0) {
+      return false;
+    }
+    const auto before = FileStamp::parse(recorded);
+    const auto now = stat_file(path);
+    return before && now && *before == *now &&
+           stamp_settled(*now, std::chrono::system_clock::from_time_t(
+                                   static_cast<std::time_t>(verified_at)));
+  };
   if (cache_valid) {
+    // Using an entry marks it as recently used for cache eviction.
+    touch_file(manifest_path.string());
     std::ifstream manifest(manifest_path);
     std::string line;
     std::string expected_pch_hash;
     if (!manifest || !std::getline(manifest, line) || line.rfind("pch\t", 0) != 0) {
       cache_valid = false;
     } else {
-      expected_pch_hash = line.substr(4);
-      bool readable = false;
-      const auto contents = read_file(pch_path, &readable);
-      if (!readable || sha256(contents) != expected_pch_hash) {
-        cache_valid = false;
-      } else {
+      const auto fields = split_tabs(line.substr(4));
+      expected_pch_hash = fields[0];
+      if (fields.size() == 3) {
+        verified_at = std::atoll(fields[2].c_str());
+      }
+      if (fields.size() == 3 && stamp_trusted(pch_path.string(), fields[1])) {
+        pch_stamp_text = fields[1];
         pch_hash_ = expected_pch_hash;
         pch_stamp_ = file_stamp(pch_path.string());
+      } else {
+        all_stamps_trusted = false;
+        ++validation_reads_;
+        const auto before = stat_file(pch_path.string());
+        bool readable = false;
+        const auto contents = read_file(pch_path, &readable);
+        if (!readable || sha256(contents) != expected_pch_hash) {
+          cache_valid = false;
+        } else {
+          pch_hash_ = expected_pch_hash;
+          pch_stamp_ = file_stamp(pch_path.string());
+          if (before) {
+            pch_stamp_text = before->to_string();
+          }
+        }
       }
     }
     while (cache_valid && std::getline(manifest, line)) {
@@ -519,15 +627,31 @@ bool EditorPchCache::prepare(clang::CompilerInstance& compiler,
         break;
       }
       const auto path = line.substr(0, tab);
-      const auto expected = line.substr(tab + 1);
-      bool readable = false;
-      const auto contents = read_file(path, &readable);
-      if (!readable || sha256(contents) != expected) {
-        cache_valid = false;
-      } else {
-        cached_dependencies[path] = expected;
-        dependency_stamps_[path] = file_stamp(path);
+      const auto fields = split_tabs(line.substr(tab + 1));
+      const auto& expected = fields[0];
+      const std::string recorded = fields.size() == 2 ? fields[1] : std::string();
+      std::string stamp_text = recorded;
+      if (!stamp_trusted(path, recorded)) {
+        all_stamps_trusted = false;
+        ++validation_reads_;
+        const auto before = stat_file(path);
+        bool readable = false;
+        const auto contents = read_file(path, &readable);
+        if (!readable || sha256(contents) != expected) {
+          cache_valid = false;
+          continue;
+        }
+        stamp_text = before ? before->to_string() : std::string();
       }
+      cached_dependencies[path] = expected;
+      dependency_stamps_[path] = file_stamp(path);
+      verified_dependencies[path] = {expected, stamp_text};
+    }
+    if (cache_valid && !all_stamps_trusted && !pch_stamp_text.empty()) {
+      // Everything was proven by content: record fresh stamps for the next start.
+      write_manifest(manifest_path, expected_pch_hash, pch_stamp_text,
+                     static_cast<std::int64_t>(std::chrono::system_clock::to_time_t(validation_start)),
+                     verified_dependencies);
     }
     if (cache_valid) {
       warm_cache_validated_ = true;
@@ -711,6 +835,12 @@ bool EditorPchCache::prepare(clang::CompilerInstance& compiler,
   cache_path_ = pch_path.string();
   active_ = true;
   status_ = "cached startup PCH is active";
+  // Keep the cache directory within its size and age limits, once per process.
+  static std::once_flag trimmed;
+  std::call_once(trimmed, [&] {
+    evict_pch_cache(cache_dir, key, pch_cache_policy_from_environment(),
+                    static_cast<std::int64_t>(std::time(nullptr)));
+  });
   return true;
 }
 
@@ -736,6 +866,10 @@ const std::string& EditorPchCache::cache_path() const noexcept {
 
 const std::string& EditorPchCache::status() const noexcept {
   return status_;
+}
+
+std::size_t EditorPchCache::validation_reads() const noexcept {
+  return validation_reads_;
 }
 
 } // namespace example

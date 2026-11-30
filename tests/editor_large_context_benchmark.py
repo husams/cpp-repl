@@ -71,6 +71,7 @@ class PtySession:
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(cwd)
+            os.environ.pop("XDG_STATE_HOME", None)
             os.environ.update(HOME=cwd, TERM="xterm-256color")
             os.execv(binary, [binary])
         self.pid = pid
@@ -416,7 +417,7 @@ def benchmark(binary, library, iterations, declarations, expect_menu, skip_menu)
             value_output = session.read_until(PROMPT)
             validation["evaluation_value_preserved"] = b"(int) 37" in visible(value_output)
             session.close()
-            history_file = Path(cwd) / ".replxx_history"
+            history_file = Path(cwd) / ".local/state/cpp-repl/history"
             history = history_file.read_text(encoding="utf8") if history_file.exists() else ""
             validation["history_excludes_display_decorations"] = not any(
                 marker in history

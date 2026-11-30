@@ -49,9 +49,13 @@ REPL
 Expected value: `(int) 42`. Save stdout **and** stderr for a bug report.
 An ordinary input error can still end with process exit status zero; check the
 diagnostics and expected result, not just the exit code.
-The REPL writes `.replxx_history` in its working directory even with piped input.
-Use an owned scratch directory for isolated experiments; preserve existing
-project history when the project's launch directory is needed.
+A piped run writes no history file and no session journal. Terminal sessions keep
+history in the project's `.cpp-repl/history` or under `~/.local/state/cpp-repl/`,
+so an owned scratch directory is no longer needed to protect a project's history.
+For one-shot checks, `cpp-repl [-compiler flags] -e '<input>' ...` or
+`cpp-repl script.repl` runs and exits with status 1 at the first failing input.
+`cpp-repl --json -e '<input>' ...` (or inputs piped to stdin) prints one JSON object
+per input with `ok`, `stdout` and `stderr`, and keeps going after a failure.
 
 ## Select the smallest useful observation
 
@@ -64,7 +68,8 @@ project history when the project's launch directory is needed.
 | Which native libraries are loaded? | `%lib` lists explicitly loaded libraries; `%libs [all] [regex]` includes dependencies |
 | Why did library lookup fail? | `%paths`, `%libinfo library`, `%add-path /absolute/libdir` |
 | Is a symbol defined, resolved, or referenced? | `%syminfo ns::func` for all overloads; `%syminfo 'ns::func(int)'` to select one (`%info` is an alias); `%demangle _Z3addii` |
-| Which names or imports match? | `%symbols lib 'libname' name '^ns::'`; `%symbols undefined`; add `all` for system images |
+| What does the compiler make of a function? | `%ir ns::func` prints its LLVM IR, `%ast ns::func` the Clang AST (also for classes, variables, aliases), `%asm ns::func` the machine code |
+| Which names or imports match? | `%symbols lib 'libname' name '^ns::'`; `%symbols undefined`; add `all` for system images; the first 1000 names are listed, `max all` lists the rest |
 | Is instrumentation changing the result? | `%hooks`, an exact `%restore signature`, then rerun the same call |
 | Did edited source take effect? | If supported, `%reload path.cpp`; compare newly created objects/callers with old ones |
 

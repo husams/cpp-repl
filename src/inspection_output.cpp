@@ -5,11 +5,15 @@
 
 #include <unistd.h>
 
+#include "editor_theme.hpp"
+
 namespace example {
 
 bool inspection_colors_enabled() {
   const auto* term = std::getenv("TERM");
-  return isatty(STDOUT_FILENO) && !std::getenv("NO_COLOR") &&
+  // NO_COLOR and TERM=dumb are folded into the initial theme; an explicit
+  // `%set theme = dark` overrides them, a non-terminal stdout never colors.
+  return isatty(STDOUT_FILENO) && current_theme() != Theme::None &&
          (!term || std::string_view(term) != "dumb");
 }
 
@@ -17,6 +21,8 @@ std::string color_inspection(std::string_view text, bool enabled, bool names_onl
   if (!enabled) {
     return std::string(text);
   }
+  const Palette& colors = palette();
+  const std::string reset = colors.out_reset;
   std::istringstream input{std::string(text)};
   std::string result, line;
   while (std::getline(input, line)) {
@@ -25,20 +31,20 @@ std::string color_inspection(std::string_view text, bool enabled, bool names_onl
       continue;
     }
     if (line.rfind("error:", 0) == 0) {
-      result += "\033[1;31m" + line + "\033[0m\n";
+      result += colors.out_error + line + reset + '\n';
     } else if (names_only) {
-      result += "\033[36m" + line + "\033[0m\n";
+      result += colors.out_name + line + reset + '\n';
     } else if (const auto split = line.find(" : "); split != std::string::npos) {
-      result += "\033[36m" + line.substr(0, split) + "\033[0m : ";
+      result += colors.out_name + line.substr(0, split) + reset + " : ";
       const auto value = line.substr(split + 3);
-      const char* color = value.rfind("0x", 0) == 0 ? "\033[33m"
+      const char* color = value.rfind("0x", 0) == 0 ? colors.out_warn
                           : value.rfind("no ", 0) == 0 || value.rfind("undefined", 0) == 0
-                              ? "\033[33m"
-                          : value.rfind("yes", 0) == 0 || value == "defined" ? "\033[32m"
-                                                                             : "\033[37m";
-      result += std::string(color) + value + "\033[0m\n";
+                              ? colors.out_warn
+                          : value.rfind("yes", 0) == 0 || value == "defined" ? colors.out_ok
+                                                                             : colors.out_value;
+      result += std::string(color) + value + reset + '\n';
     } else {
-      result += "\033[1;36m" + line + "\033[0m\n";
+      result += colors.out_heading + line + reset + '\n';
     }
   }
   return result;

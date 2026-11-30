@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <functional>
 #include <iomanip>
 #include <sstream>
 #include <tuple>
 
 #include "llvm/Demangle/Demangle.h"
+#include "native_symbol_cache.hpp"
 
 #ifdef CPP_REPL_RUNTIME_SYMBOLS
 #include "native_runtime.hpp"
@@ -74,16 +76,22 @@ bool is_system_library(const std::string& path) {
 
 void native_loaded_symbols(const std::regex& library, const std::regex& name,
                            std::vector<LoadedSymbol>& result,
-                           bool include_system) {
+                           bool include_system,
+                           const std::string& name_literal) {
 #ifdef CPP_REPL_RUNTIME_SYMBOLS
-  for (const auto& module : native_modules()) {
+  const auto modules = native_modules();
+  prune_native_export_tables(modules);
+  for (const auto& module : modules) {
     if ((!include_system && is_system_library(module.path)) ||
         !std::regex_search(module.path, library))
       continue;
-    for (const auto& symbol : native_exports(module)) {
-      const auto readable = readable_symbol_name(symbol.name);
-      if (!std::regex_search(readable, name)) continue;
-      std::string kind = symbol.function ? "function" : "variable";
+    const auto table = native_export_table(module);
+    for (std::size_t row = 0; row < table->size(); ++row) {
+      const auto readable = table->readable(row);
+      if (!name_literal.empty() && readable.find(name_literal) == std::string_view::npos)
+        continue;
+      if (!std::regex_search(readable.data(), readable.data() + readable.size(), name)) continue;
+      std::string kind = table->function(row) ? "function" : "variable";
       for (const auto* prefix : {"vtable for ", "VTT for ", "typeinfo for ",
                                  "typeinfo name for ", "guard variable for "}) {
         if (readable.rfind(prefix, 0) == 0) {
@@ -92,8 +100,8 @@ void native_loaded_symbols(const std::regex& library, const std::regex& name,
           break;
         }
       }
-      result.push_back(
-          {module.path, kind, readable, symbol.name, symbol.address});
+      result.push_back({module.path, kind, std::string(readable),
+                        std::string(table->mangled(row)), table->address(row)});
     }
   }
 #else
@@ -101,6 +109,58 @@ void native_loaded_symbols(const std::regex& library, const std::regex& name,
   (void)name;
   (void)result;
   (void)include_system;
+  (void)name_literal;
+#endif
+}
+
+std::size_t native_export_count(const std::string& library_path) {
+#ifdef CPP_REPL_RUNTIME_SYMBOLS
+  for (const auto& module : native_modules())
+    if (module.path == library_path) return native_export_table(module)->size();
+#else
+  (void)library_path;
+#endif
+  return 0;
+}
+
+void SymbolNames::add(std::string name) {
+  owned.push_back(one_line(name));
+  names.push_back(owned.back());
+}
+
+void native_symbol_names(const std::regex& library, const std::string& name_pattern,
+                         bool include_system, SymbolNames& result) {
+#ifdef CPP_REPL_RUNTIME_SYMBOLS
+  std::regex name;
+  const bool every_name = name_pattern.empty();
+  if (!every_name) name.assign(name_pattern, std::regex::ECMAScript);
+  const auto literal = required_literal(name_pattern);
+  const auto modules = native_modules();
+  prune_native_export_tables(modules);
+  for (const auto& module : modules) {
+    if ((!include_system && is_system_library(module.path)) ||
+        !std::regex_search(module.path, library))
+      continue;
+    auto table = native_export_table(module);
+    for (std::size_t row = 0; row < table->size(); ++row) {
+      const auto readable = table->readable(row);
+      if (!literal.empty() && readable.find(literal) == std::string_view::npos) continue;
+      if (!every_name &&
+          !std::regex_search(readable.data(), readable.data() + readable.size(), name))
+        continue;
+      if (table->has_control_characters()) {
+        result.add(std::string(readable));
+      } else {
+        result.names.push_back(readable);
+      }
+    }
+    result.tables.push_back(std::move(table));
+  }
+#else
+  (void)library;
+  (void)name_pattern;
+  (void)include_system;
+  (void)result;
 #endif
 }
 
@@ -129,14 +189,51 @@ void native_undefined_symbols(const std::regex& library, const std::regex& name,
 #endif
 }
 
+std::string format_symbol_names(std::vector<std::string_view> names, std::size_t limit) {
+  // Open addressing over name positions: listing hundreds of thousands of
+  // names must not allocate a node for each.
+  std::vector<std::uint32_t> slots;
+  std::size_t capacity = 16;
+  while (capacity < names.size() * 2) capacity *= 2;
+  slots.assign(capacity, 0);
+  const std::hash<std::string_view> hash;
+  std::size_t kept = 0;
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    const auto name = names[i];
+    std::size_t slot = hash(name) & (capacity - 1);
+    bool duplicate = false;
+    while (slots[slot]) {
+      if (names[slots[slot] - 1] == name) {
+        duplicate = true;
+        break;
+      }
+      slot = (slot + 1) & (capacity - 1);
+    }
+    if (duplicate) continue;
+    names[kept] = name;
+    slots[slot] = static_cast<std::uint32_t>(++kept);
+  }
+  names.resize(kept);
+  const auto shown = limit && kept > limit ? limit : kept;
+  if (shown < kept) {
+    std::partial_sort(names.begin(), names.begin() + shown, names.end());
+  } else {
+    std::sort(names.begin(), names.end());
+  }
+  std::string result;
+  for (std::size_t i = 0; i < shown; ++i) {
+    result.append(names[i]);
+    result += '\n';
+  }
+  if (shown < kept)
+    result += "... " + std::to_string(kept - shown) + " more (add \"max all\" to list every name)\n";
+  return result;
+}
+
 std::string format_loaded_symbols(std::vector<LoadedSymbol> symbols) {
   std::vector<std::string> names;
   for (const auto& symbol : symbols) names.push_back(one_line(symbol.name));
-  std::sort(names.begin(), names.end());
-  names.erase(std::unique(names.begin(), names.end()), names.end());
-  std::string result;
-  for (const auto& name : names) result += name + '\n';
-  return result;
+  return format_symbol_names(std::vector<std::string_view>(names.begin(), names.end()));
 }
 
 }  // namespace example

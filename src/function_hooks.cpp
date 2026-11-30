@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <utility>
 
 #include "clang/AST/ASTContext.h"
@@ -14,16 +15,19 @@
 #include "clang/AST/Mangle.h"
 #include "clang/AST/QualTypeNames.h"
 #include "clang/Basic/SourceManager.h"
-#include "clang/CodeGen/ModuleBuilder.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Interpreter/Interpreter.h"
 #include "clang/Interpreter/PartialTranslationUnit.h"
+#include "codegen_support.hpp"
 #include "cpp_lexer.hpp"
+#include "hook_symbol_index.hpp"
 #include "interpreter_symbols.hpp"
 #include "definition_shadowing.hpp"
+#include "exception_spec.hpp"
 #include "interpreter_undo.hpp"
 #include "native_call_patch.hpp"
 #include "llvm/Config/llvm-config.h"
+#include "llvm/Demangle/Demangle.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/Error.h"
@@ -33,25 +37,6 @@
 
 namespace example {
 namespace {
-
-std::unique_ptr<clang::CodeGenerator> make_codegen(clang::CompilerInstance& compiler,
-    const std::string& name, llvm::LLVMContext& context) {
-#if LLVM_VERSION_MAJOR >= 22
-  return clang::CreateLLVMCodeGen(compiler, name, context);
-#else
-  return std::unique_ptr<clang::CodeGenerator>(clang::CreateLLVMCodeGen(
-      compiler.getDiagnostics(), name, &compiler.getVirtualFileSystem(),
-      compiler.getHeaderSearchOpts(), compiler.getPreprocessorOpts(), compiler.getCodeGenOpts(), context));
-#endif
-}
-
-std::unique_ptr<llvm::Module> release_module(clang::CodeGenerator& generator) {
-#if LLVM_VERSION_MAJOR >= 22
-  return generator.ReleaseModule();
-#else
-  return std::unique_ptr<llvm::Module>(generator.ReleaseModule());
-#endif
-}
 
 void functions(clang::DeclContext& context, std::vector<clang::FunctionDecl*>& out,
                const clang::SourceManager& sources) {
@@ -188,6 +173,10 @@ bool split_signature(const std::string& text, const std::string& helper, Signatu
     return false;
   }
   std::size_t first = *first_component;
+  if (first > 0 && word(first - 1) == "~") {
+    error = "destructors cannot be named in a signature; hook the code that calls them";
+    return false;
+  }
   // A space before a leading :: can separate a qualified return type from
   // the target, e.g. ns::Result ::ns::function(...).
   while (first >= 2 && word(first - 1) == "::" &&
@@ -262,6 +251,7 @@ struct FunctionHooks::Impl {
   llvm::orc::LLJIT& jit;
   std::map<std::string, Target> targets;
   std::map<std::pair<std::string, std::string>, Target> calls;
+  HookSymbolIndex symbols;
   unsigned next_id = 0;
 
   clang::FunctionDecl* resolve(const std::string& text, std::vector<std::string>* names,
@@ -308,7 +298,8 @@ struct FunctionHooks::Impl {
       if (signature.is_volatile) qualifiers += " volatile";
       if (signature.ref == clang::RQ_LValue) qualifiers += " &";
       if (signature.ref == clang::RQ_RValue) qualifiers += " &&";
-      const bool nothrow = probe->getType()->castAs<clang::FunctionProtoType>()->isNothrow();
+      const bool nothrow =
+          is_nothrow(&interp.getCompilerInstance()->getSema(), *probe);
       const std::string exception = nothrow ? " noexcept" : "";
       const auto selector = helper + "_select";
       const auto result = helper + "_target";
@@ -446,7 +437,7 @@ struct FunctionHooks::Impl {
         if (!check(function)) return fail();
       for (const auto& global : compiled.TheModule->globals())
         if (!check(global)) return fail();
-      if (llvm::Error execution = interp.Execute(compiled)) {
+      if (llvm::Error execution = guarded_execute(interp, compiled)) {
         error = llvm::toString(std::move(execution));
         return fail();
       }
@@ -640,7 +631,7 @@ std::optional<CallableDefinition> FunctionHooks::definition(const std::string& s
       declaration += " &&";
     }
   }
-  if (type->isNothrow()) {
+  if (is_nothrow(&impl_->interp.getCompilerInstance()->getSema(), *function)) {
     declaration += " noexcept";
   }
   qualified(function->getReturnType()).getAsStringInternal(declaration, policy);
@@ -698,24 +689,26 @@ HookInstrumentation FunctionHooks::instrument(clang::PartialTranslationUnit& inp
   if (!input.TheModule) return added;
   auto& module = *input.TheModule;
   auto& context = impl_->interp.getASTContext();
-  std::vector<clang::FunctionDecl*> declarations;
-  for (auto* tu : context.getTranslationUnitDecl()->redecls())
-    functions(*tu, declarations, context.getSourceManager());
-  std::set<std::string> user_symbols;
-  for (auto* decl : declarations)
-    if (!decl->isVariadic() && !decl->isTemplated() && !decl->isConstexpr())
-      user_symbols.insert(symbol_name(context, *decl));
+  // Only functions the module mentions can need instrumenting, so look each of
+  // them up by symbol instead of walking every declaration in the session.
+  impl_->symbols.refresh(context);
+  std::unordered_map<std::string, clang::FunctionDecl*> resolved;
+  const auto session_function = [&](llvm::StringRef symbol) {
+    auto found = resolved.find(symbol.str());
+    if (found == resolved.end())
+      found = resolved.emplace(symbol.str(), impl_->symbols.find(symbol)).first;
+    return found->second;
+  };
+  std::vector<llvm::Function*> mentioned;
+  for (auto& function : module)
+    if (!function.isIntrinsic()) mentioned.push_back(&function);
   // Keep native library symbols intact. Only references generated by this
   // interpreter are redirected to a stable JIT entry with a mutable slot.
   std::map<llvm::Function*, std::string> external_symbols;
-  std::set<std::string> processed_externals;
-  for (auto* decl : declarations) {
-    if (decl->isVariadic() || decl->isTemplated() || decl->isConstexpr())
-      continue;
-    const std::string name = symbol_name(context, *decl);
-    auto* function = module.getFunction(name);
-    if (!function || function->isIntrinsic() ||
-        !processed_externals.insert(name).second) continue;
+  for (auto* function : mentioned) {
+    const std::string name = function->getName().str();
+    auto* decl = session_function(name);
+    if (!decl) continue;
     auto found = impl_->targets.find(name);
     if (decl->getDefinition()) {
 #ifndef CPP_REPL_NATIVE_CALL_PATCHES
@@ -753,14 +746,10 @@ HookInstrumentation FunctionHooks::instrument(clang::PartialTranslationUnit& inp
     external_symbols.emplace(entry, name);
     if (is_new) dispatch_through_slot(*entry, function, found->second.slot, true);
   }
-  std::set<std::string> processed;
-  for (const auto* decl : declarations) {
-    if (decl->isVariadic() || decl->isTemplated() || decl->isConstexpr()) continue;
-    const std::string name = symbol_name(context, *decl);
-    llvm::Function* function = module.getFunction(name);
-    if (!function || function->isDeclaration()) continue;
-    // A declaration can occur both in the class and out of line in one input.
-    if (!processed.insert(name).second) continue;
+  for (auto* function : mentioned) {
+    if (function->isDeclaration()) continue;
+    const std::string name = function->getName().str();
+    if (!session_function(name)) continue;
     // Give each direct caller/callee pair its own mutable slot before cloning
     // the body. Existing callers can then be filtered without recompilation.
     for (auto& block : *function)
@@ -773,7 +762,7 @@ HookInstrumentation FunctionHooks::instrument(clang::PartialTranslationUnit& inp
         const auto external = external_symbols.find(callee);
         const std::string callee_name = external == external_symbols.end()
             ? callee->getName().str() : external->second;
-        if (!user_symbols.count(callee_name)) continue;
+        if (!session_function(callee_name)) continue;
         const auto key = std::make_pair(name, callee_name);
         auto edge = impl_->calls.find(key);
         const bool new_edge = edge == impl_->calls.end();
@@ -868,6 +857,16 @@ bool FunctionHooks::restore(const std::string& signature, std::string& error,
   return update(std::nullopt, signature, "", error, caller);
 }
 
+namespace {
+
+// A redefinition gets a new versioned symbol, but a user names the function
+// the same way. Equal stems are versions of one function.
+std::string version_stem(const std::string& symbol) {
+  return unversioned_name(llvm::demangle(symbol));
+}
+
+}  // namespace
+
 bool FunctionHooks::update(std::optional<HookKind> kind, const std::string& signature_text,
                            const std::string& body, std::string& error,
                            const std::string& caller_text) {
@@ -900,9 +899,29 @@ bool FunctionHooks::update(std::optional<HookKind> kind, const std::string& sign
       clear.emplace_back(&target, address->toPtr<std::uintptr_t*>());
       return true;
     };
-    if (found != impl_->targets.end() && !add(found->second)) return false;
+    // Callers compiled before a redefinition still reach the older versions.
+    const auto stem = version_stem(symbol);
+    for (auto& entry : impl_->targets)
+      if (version_stem(entry.first) == stem && !add(entry.second)) return false;
     for (auto& entry : impl_->calls)
-      if (entry.first.second == symbol && !add(entry.second)) return false;
+      if (version_stem(entry.first.second) == stem && !add(entry.second)) return false;
+    return impl_->clear(clear, error);
+  }
+  if (!kind) {
+    std::vector<std::pair<Impl::Target*, std::uintptr_t*>> clear;
+    const auto caller_stem = version_stem(symbol_name(context, *caller));
+    const auto stem = version_stem(symbol);
+    for (auto& entry : impl_->calls) {
+      if (version_stem(entry.first.first) != caller_stem ||
+          version_stem(entry.first.second) != stem)
+        continue;
+      auto address = lookup_symbol(jit, entry.second.slot);
+      if (!address) {
+        error = llvm::toString(address.takeError());
+        return false;
+      }
+      clear.emplace_back(&entry.second, address->toPtr<std::uintptr_t*>());
+    }
     return impl_->clear(clear, error);
   }
   if (found == impl_->targets.end()) {
@@ -1013,7 +1032,8 @@ bool FunctionHooks::update(std::optional<HookKind> kind, const std::string& sign
   }
   const std::string result_type = "__cpp_repl_ret_" + id;
   const std::string wrapper = "__cpp_repl_hook_" + id;
-  const bool is_noexcept = selected->getType()->castAs<clang::FunctionProtoType>()->isNothrow();
+  const bool is_noexcept =
+      is_nothrow(&interp.getCompilerInstance()->getSema(), *selected);
   source += "extern \"C\" " + result_type + " " + wrapper + "(" + parameters + ")" +
             (is_noexcept ? " noexcept" : "") + " {\n";
   auto block = [&](const Impl::Body& code, bool returns) {

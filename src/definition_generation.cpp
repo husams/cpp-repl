@@ -26,10 +26,12 @@
 #include "clang/AST/QualTypeNames.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/Basic/SourceManager.h"
+#include "clang/Frontend/CompilerInstance.h"
 #include "clang/Interpreter/Interpreter.h"
 #include "clang/Interpreter/PartialTranslationUnit.h"
 #include "cpp_symbols.hpp"
 #include "definition_shadowing.hpp"
+#include "exception_spec.hpp"
 #include "function_hooks.hpp"
 #include "interpreter_symbols.hpp"
 #include "llvm/Config/llvm-config.h"
@@ -91,7 +93,8 @@ std::string symbol_name(clang::ASTContext& context, const clang::NamedDecl* decl
   return result;
 }
 
-std::string signature(clang::ASTContext& context, const clang::FunctionDecl& function) {
+std::string signature(clang::ASTContext& context, clang::Sema& sema,
+                      const clang::FunctionDecl& function) {
   auto policy = context.getPrintingPolicy();
   policy.FullyQualifiedName = true;
   policy.SuppressTagKeyword = true;
@@ -138,8 +141,7 @@ std::string signature(clang::ASTContext& context, const clang::FunctionDecl& fun
       name += " &&";
     }
   }
-  if (const auto* proto = function.getType()->getAs<clang::FunctionProtoType>();
-      proto && proto->isNothrow()) {
+  if (is_nothrow(&sema, function)) {
     name += " noexcept";
   }
   return name;
@@ -384,6 +386,7 @@ std::string generate_definition_entries(clang::Interpreter& interpreter, Functio
                                         const std::function<bool(const std::string&, bool,
                                                                  const std::string&)>& can_define) {
   auto& context = interpreter.getASTContext();
+  auto& sema = interpreter.getCompilerInstance()->getSema();
   References references(context);
   for (std::size_t i = 0; i < prepared.source_inputs; ++i) {
     references.TraverseDecl(prepared.inputs[i]->TUPart);
@@ -447,7 +450,7 @@ std::string generate_definition_entries(clang::Interpreter& interpreter, Functio
     }
     if (const auto* key = context.getCurrentKeyFunction(record)) {
       references.add(key, record->getLocation());
-      const auto owner = signature(context, *key);
+      const auto owner = signature(context, sema, *key);
       support_owners[vtable] = owner;
       support_owners[rtti] = owner;
     }
@@ -473,14 +476,14 @@ std::string generate_definition_entries(clang::Interpreter& interpreter, Functio
     }
     std::string target, reason, value;
     if (const auto* function = llvm::dyn_cast<clang::FunctionDecl>(ref.decl)) {
-      target = signature(context, *function);
+      target = signature(context, sema, *function);
       if (!hooks.definition(target, reason)) {
         if (reason.empty()) {
           reason = "unsupported callable";
         }
       } else {
         const auto type = function->getReturnType();
-        const bool nothrow = function->getType()->castAs<clang::FunctionProtoType>()->isNothrow();
+        const bool nothrow = is_nothrow(&sema, *function);
         const auto* record = type->getAsCXXRecordDecl();
         if (!function->isNoReturn() && (type->isVoidType() || type->isScalarType())) {
           value = type->isVoidType() ? "" : "return {};";

@@ -6,6 +6,7 @@
 namespace clang {
 class CompilerInstance;
 class NamedDecl;
+class TranslationUnitDecl;
 } // namespace clang
 
 namespace example {
@@ -17,6 +18,17 @@ void version_source_files(clang::CompilerInstance &compiler,
                           const std::vector<std::string> &files);
 void hide_source_definitions(clang::CompilerInstance &compiler,
                              const std::vector<std::string> &files);
+
+// Block add. After each file of a batch is parsed, hide the declarations that
+// have no external linkage and were written in that file, so the next file can
+// declare the same names. When the batch commits they stay hidden: they belong
+// to their file, and a later reload of another file must not see them. When it
+// is rolled back (restore true) they are made visible again first, so that
+// undoing the inputs finds every declaration where Clang expects it.
+void hide_file_local_names(clang::CompilerInstance &compiler,
+                           clang::TranslationUnitDecl &unit,
+                           const std::string &file);
+void release_file_local_names(clang::CompilerInstance &compiler, bool restore);
 
 // Staged definitions complete existing declarations and must retain their
 // original linker identities, rather than creating prompt redefinition versions.

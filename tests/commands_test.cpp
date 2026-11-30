@@ -382,11 +382,11 @@ TEST(Grammar, MemberCommandsRejectMissingInvalidAndDuplicateOptions) {
   }
 }
 
-TEST(Grammar, HelpAndQuitTakeNoArguments) {
+TEST(Grammar, HelpTakesOneCommandAndQuitTakesNoArguments) {
   const std::string text = "%help me now ";
   const ParsedCommand cmd = parse_command(text);
-  EXPECT_EQ(cmd.error, "%help takes no arguments");
-  EXPECT_EQ(error_text(text, cmd), "me now");
+  EXPECT_EQ(cmd.error, "%help takes at most one argument");
+  EXPECT_EQ(error_text(text, cmd), "now");
   EXPECT_EQ(parse_command("%quit 1").error, "%quit takes no arguments");
 }
 
@@ -812,7 +812,7 @@ TEST(Dispatch, QuitStopsAndHelpListsCommands) {
   for (const std::string& name : command_names()) {
     EXPECT_NE(out.str().find(name), std::string::npos) << name;
   }
-  EXPECT_EQ(command_names().size(), 37u);
+  EXPECT_EQ(command_names().size(), 47u);  // 44 plus %try, %ir and %ast
 }
 
 TEST(Dispatch, PathsShowsConfiguredDirectoriesAndLoaderSettings) {
@@ -841,7 +841,7 @@ TEST(Dispatch, UnknownCommandSuggestsHelp) {
   LibraryManager libs;
   std::ostringstream out;
   EXPECT_TRUE(dispatch(parse_command("%exit"), libs, out));
-  EXPECT_EQ(out.str(), "error: unknown command '%exit' (try %help)\n");
+  EXPECT_EQ(out.str(), "error: unknown command '%exit' (did you mean '%quit'? try %help)\n");
 }
 
 TEST(Dispatch, AddPathAddsEachExistingDir) {

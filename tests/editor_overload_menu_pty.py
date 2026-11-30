@@ -247,7 +247,7 @@ with tempfile.TemporaryDirectory() as cwd:
     check("class-name command completion does not open a C++ overload picker",
           "> menu_pick(int first)" not in plain(out["command_class_prefix"]) and
           "> menu_pick(int first, int second)" not in plain(out["command_class_prefix"]))
-    saved = (Path(cwd) / ".replxx_history").read_text()
+    saved = (Path(cwd) / ".local/state/cpp-repl/history").read_text()
     check("menus and parameter annotations never enter history",
           "menu_pick(first:" not in saved and "-> int" not in saved and
           "menu_object.choose(left:" not in saved)

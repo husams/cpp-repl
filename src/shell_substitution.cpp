@@ -1,6 +1,7 @@
 #include "commands.hpp"
 
 #include <cerrno>
+#include <csignal>
 #include <cstring>
 #include <fcntl.h>
 #include <spawn.h>
@@ -20,6 +21,10 @@ extern char **environ;
 
 namespace example {
 namespace {
+
+// A substitution becomes part of a REPL command line held in memory; anything
+// larger is a runaway command, not an argument.
+constexpr std::size_t kMaxSubstitutionBytes = 16 * 1024 * 1024;
 
 class Descriptor {
 public:
@@ -87,6 +92,7 @@ std::optional<std::string> capture_shell(const std::string &script,
   }
   writer.reset();
   std::string output;
+  bool too_large = false;
   std::array<char, 4096> buffer;
   while (true) {
     const auto count = read(reader.get(), buffer.data(), buffer.size());
@@ -103,10 +109,16 @@ std::optional<std::string> capture_shell(const std::string &script,
       destination->write(buffer.data(), count);
       destination->flush();
     } else {
+      if (output.size() + static_cast<std::size_t>(count) > kMaxSubstitutionBytes) {
+        too_large = true;
+        break;
+      }
       output.append(buffer.data(), static_cast<std::size_t>(count));
     }
   }
   reader.reset();
+  if (too_large)
+    kill(child, SIGKILL);
   int status = 0;
   pid_t waited;
   do {
@@ -121,6 +133,10 @@ std::optional<std::string> capture_shell(const std::string &script,
   else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
     error = "shell process failed with exit status " +
             std::to_string(WEXITSTATUS(status));
+  if (too_large)
+    error = "shell output exceeds the " +
+            std::to_string(kMaxSubstitutionBytes / (1024 * 1024)) +
+            " MiB substitution limit";
   if (!error.empty())
     return std::nullopt;
   if (output.find('\0') != std::string::npos) {
@@ -161,7 +177,9 @@ ParsedCommand expand_shell_substitutions(const ParsedCommand &command) {
   }
   expanded.append(command.original_text, previous, std::string::npos);
   // Captured text is parsed as arguments, never executed as more substitutions.
-  return parse_command(expanded, false);
+  auto result = parse_command(expanded, false);
+  result.original_text = std::move(expanded);  // the session journal records this text
+  return result;
 }
 
 } // namespace example

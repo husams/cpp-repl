@@ -47,9 +47,49 @@ void close_handles(std::vector<void*>& handles, std::size_t keep = 0) {
   }
 }
 
+// Why dlopen must not be given `file`, or "". dlopen opens a FIFO and waits for
+// a writer, and maps a truncated library that then kills the process with
+// SIGBUS on first use.
+std::string unloadable(const std::string& file) {
+  std::error_code ec;
+  const auto status = fs::status(file, ec);
+  if (ec || !fs::exists(status) || fs::is_directory(status)) return {};
+  if (!fs::is_regular_file(status)) return "not a regular file";
+  return library_load_problem(file);
+}
+
+// A plain name is searched by the loader, which may also look in the current
+// directory (an empty RPATH or LD_LIBRARY_PATH entry): check those files too.
+std::string unloadable_by_name(const std::string& name) {
+  std::vector<std::string> directories{"."};
+  if (const char* environment = std::getenv("LD_LIBRARY_PATH")) {
+    std::string list = environment;
+    for (std::size_t begin = 0; begin <= list.size();) {
+      auto end = list.find(':', begin);
+      if (end == std::string::npos) end = list.size();
+      directories.push_back(list.substr(begin, end - begin));
+      begin = end + 1;
+    }
+  }
+  for (const auto& directory : directories) {
+    const auto file = (fs::path(directory.empty() ? "." : directory) / name).string();
+    if (auto problem = unloadable(file); !problem.empty()) return file + ": " + problem;
+  }
+  return {};
+}
+
 void* load_with_dependencies(const std::string& path, const std::vector<std::string>& search,
                              std::set<std::string>& visiting, std::vector<void*>& handles,
                              std::string& error) {
+  std::error_code ec;
+  if (auto problem = is_direct(path) ? unloadable(path) : std::string(); !problem.empty()) {
+    error = path + ": " + problem;
+    return nullptr;
+  }
+  if (!is_direct(path)) {
+    error = unloadable_by_name(path);
+    if (!error.empty()) return nullptr;
+  }
   if (void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL)) {
     handles.push_back(handle);
     return handle;
@@ -57,7 +97,6 @@ void* load_with_dependencies(const std::string& path, const std::vector<std::str
   const auto* message = dlerror();
   error = message ? message : "dlopen failed";
   const auto original_error = error;
-  std::error_code ec;
   if (!is_direct(path) || !fs::is_regular_file(path, ec)) {
     return nullptr;
   }

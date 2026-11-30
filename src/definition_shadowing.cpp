@@ -19,6 +19,7 @@
 #include "clang/Sema/Scope.h"
 #include "clang/Sema/Sema.h"
 #include "interpreter_undo.hpp"
+#include "value_format.hpp"
 
 namespace example {
 namespace {
@@ -110,11 +111,14 @@ class ShadowConsumer : public clang::ASTConsumer {
     bool on_scope_chain;
   };
   std::vector<Hidden> hidden_;
+  // Block add: names hidden between the files of one batch.
+  std::vector<Hidden> file_local_;
   std::set<std::string> version_files_;
   bool capture_semicolon_expressions_ = false;
   bool preserve_identity_ = false;
 
-  void hide(clang::DeclContext *context, clang::NamedDecl *old) {
+  void hide(clang::DeclContext *context, clang::NamedDecl *old,
+            std::vector<Hidden> *record = nullptr) {
     if (auto *map = context->getPrimaryContext()->getLookupPtr()) {
       auto found = map->find(old->getDeclName());
       if (found == map->end())
@@ -141,7 +145,51 @@ class ShadowConsumer : public clang::ASTConsumer {
         if (auto *scope = sema.getScopeForContext(context))
           scope->RemoveDecl(old);
       }
-      hidden_.push_back({context, old, on_scope_chain});
+      (record ? *record : hidden_).push_back({context, old, on_scope_chain});
+    }
+  }
+
+  // Block add: hide what `file` declared at namespace scope without external
+  // linkage (statics, anonymous-namespace members, file-scope typedefs,
+  // using-directives), so the next file may declare the same names.
+  void hide_file_local(clang::DeclContext &scope, const std::string &file) {
+    auto &manager = compiler_.getSourceManager();
+    std::vector<clang::Decl *> children(scope.decls_begin(), scope.decls_end());
+    for (auto *child : children) {
+      if (auto *space = llvm::dyn_cast<clang::NamespaceDecl>(child)) {
+        if (!space->isImplicit() &&
+            (!space->getName().starts_with("__") || version_namespace(space)))
+          hide_file_local(*space, file);
+        continue;
+      }
+      auto *named = llvm::dyn_cast<clang::NamedDecl>(child);
+      if (!named || named->isInvalidDecl() || named->getDeclName().isEmpty() ||
+          !named->getDeclContext()->isFileContext() ||
+          named->getLexicalDeclContext() != named->getDeclContext())
+        continue;
+      const bool directive = llvm::isa<clang::UsingDirectiveDecl, clang::UsingDecl,
+                                       clang::UsingShadowDecl, clang::NamespaceAliasDecl>(named);
+      if (!directive) {
+        if (named->isExternallyVisible() || named->isImplicit())
+          continue;
+        if (auto *function = llvm::dyn_cast<clang::FunctionDecl>(named))
+          if (function->isTemplateInstantiation() || function->isFunctionTemplateSpecialization())
+            continue;
+        if (llvm::isa<clang::ClassTemplateSpecializationDecl,
+                      clang::VarTemplateSpecializationDecl>(named))
+          continue;
+      }
+      if (manager.getFilename(manager.getExpansionLoc(named->getLocation())).str() != file)
+        continue;
+      // A version namespace is inline: its members are looked up in the parent.
+      auto *context = named->getDeclContext();
+      if (version_namespace(context))
+        context = context->getParent();
+      hide(context, named, &file_local_);
+      if (auto *enumeration = llvm::dyn_cast<clang::EnumDecl>(named))
+        if (!enumeration->isScoped())
+          for (auto *value : enumeration->enumerators())
+            hide(context, value, &file_local_);
     }
   }
 
@@ -170,7 +218,9 @@ class ShadowConsumer : public clang::ASTConsumer {
     if (llvm::isa<clang::ClassTemplateSpecializationDecl,
                   clang::VarTemplateSpecializationDecl>(named))
       return;
-    if (!llvm::is_contained(named->getLexicalDeclContext()->decls(), named))
+    // A constant-time test of the context's declaration chain; walking decls()
+    // here made every declaration cost the size of the whole context.
+    if (!named->getLexicalDeclContext()->isDeclInLexicalTraversal(named))
       return;
     auto &context = compiler_.getASTContext();
     auto &manager = context.getSourceManager();
@@ -284,6 +334,28 @@ public:
       }
     hidden_.clear();
   }
+  void hide_file_locals(clang::TranslationUnitDecl &unit, const std::string &file) {
+    hide_file_local(unit, file);
+  }
+  // After a batch commits the names stay hidden for good: they belong to their
+  // file, and a reload of another file must not see them. Only the bookkeeping
+  // is released. Before a batch is undone they are made visible again, because
+  // Clang's cleanup of the undone inputs expects every declaration to be where
+  // it put it (removing a hidden using-directive crashes it).
+  void release_file_locals(bool restore) {
+    if (restore) {
+      auto &sema = compiler_.getSema();
+      for (auto entry = file_local_.rbegin(); entry != file_local_.rend(); ++entry) {
+        entry->context->makeDeclVisibleInContext(entry->declaration);
+        if (entry->on_scope_chain) {
+          sema.IdResolver.AddDecl(entry->declaration);
+          if (sema.TUScope)
+            sema.TUScope->AddDecl(entry->declaration);
+        }
+      }
+    }
+    file_local_.clear();
+  }
   void version_files(const std::vector<std::string> &files) {
     version_files_ = {files.begin(), files.end()};
   }
@@ -321,19 +393,25 @@ public:
     for (auto* declaration : declarations) {
       if (compiler_.getDiagnostics().hasErrorOccurred())
         detach_new_using_directives(declaration);
-      if (capture_semicolon_expressions_ && !compiler_.getDiagnostics().hasErrorOccurred()) {
+      if (!compiler_.getDiagnostics().hasErrorOccurred()) {
         auto* statement = llvm::dyn_cast<clang::TopLevelStmtDecl>(declaration);
         auto* expression = statement && statement->getStmt()
                                ? llvm::dyn_cast<clang::Expr>(statement->getStmt())
                                : nullptr;
-        if (expression && safe_to_capture_expression(*expression) &&
+        // The parser already marks an expression without ';' as a value to
+        // capture; a ';' expression is captured only when the option asks.
+        if (expression &&
+            (statement->isSemiMissing() ||
+             (capture_semicolon_expressions_ && safe_to_capture_expression(*expression))) &&
             compiler_.getSourceManager()
                 .getBufferName(
                     compiler_.getSourceManager().getExpansionLoc(statement->getBeginLoc()))
                 .starts_with("input_line_")) {
           // ParseAndExecute emits the PTU before returning, so this capture
           // policy must be applied while the declaration is delivered here.
-          statement->setSemiMissing();
+          // Types Clang's capture cannot hold are rewritten instead.
+          if (use_clang_value_capture(compiler_, *statement, *expression))
+            statement->setSemiMissing();
         }
       }
       shadow(declaration);
@@ -447,6 +525,17 @@ void version_source_files(clang::CompilerInstance &compiler,
   std::lock_guard<std::mutex> lock(consumers_mutex);
   if (auto found = consumers.find(&compiler); found != consumers.end())
     found->second->version_files(files);
+}
+void hide_file_local_names(clang::CompilerInstance &compiler, clang::TranslationUnitDecl &unit,
+                           const std::string &file) {
+  std::lock_guard<std::mutex> lock(consumers_mutex);
+  if (auto found = consumers.find(&compiler); found != consumers.end())
+    found->second->hide_file_locals(unit, file);
+}
+void release_file_local_names(clang::CompilerInstance &compiler, bool restore) {
+  std::lock_guard<std::mutex> lock(consumers_mutex);
+  if (auto found = consumers.find(&compiler); found != consumers.end())
+    found->second->release_file_locals(restore);
 }
 void hide_source_definitions(clang::CompilerInstance &compiler,
                              const std::vector<std::string> &files) {

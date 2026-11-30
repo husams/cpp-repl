@@ -1,12 +1,16 @@
 #include "source_reload.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <map>
 #include <optional>
 #include <set>
+#include <unordered_map>
 #include <utility>
 
 #include "definition_shadowing.hpp"
+#include "file_stamp.hpp"
+#include "clang/AST/ASTContext.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Lex/HeaderSearch.h"
@@ -29,6 +33,14 @@ struct SourceReload::Impl {
   std::map<clang::FileID, std::set<std::string>> includes;
   std::map<std::string, clang::FileID> loaded_files;
   std::map<std::string, std::optional<clang::FileID>> loaded_backups;
+  // A tracked file whose stat() stamp equals the one seen when its contents
+  // last matched the recorded text is not read again. Per source root, because
+  // each root records its own copy of a shared header's text.
+  struct Verified {
+    FileStamp stamp;
+    bool settled;
+  };
+  std::unordered_map<std::string, std::unordered_map<std::string, Verified>> verified;
   std::set<std::string> unreadable;
   std::set<std::string> hidden_files;
   std::vector<std::string> refreshing;
@@ -47,6 +59,64 @@ struct SourceReload::Impl {
   std::map<clang::IdentifierInfo *, const clang::MacroDirective *> refresh_undefs;
   bool modified = false;
   bool reloading = false;
+  // Block add. `journal` records every macro change of the batch.
+  struct MacroChange {
+    clang::IdentifierInfo *identifier;
+    clang::MacroInfo *previous;
+    std::string file;
+  };
+  struct Checkpoint {
+    std::size_t backups = 0;
+    std::size_t journal = 0;
+  };
+  bool batch = false;
+  // Roots added by a batch. Their file-local names stay hidden, also when one
+  // of them is reloaded, so reloading two of them does not make them collide.
+  std::set<std::string> isolated;
+  Checkpoint mark;
+  std::vector<MacroChange> journal;
+  std::map<std::string, std::pair<Files, Files>> batch_roots;
+
+  std::string spelling_file(clang::SourceLocation location) {
+    auto &manager = compiler.getSourceManager();
+    return manager.getFilename(manager.getExpansionLoc(location)).str();
+  }
+
+  void restore(const Backup &backup) {
+    auto &manager = compiler.getSourceManager();
+    auto &pp = compiler.getPreprocessor();
+    manager.overrideFileContents(backup.file, backup.contents);
+    const auto id = manager.translateFile(backup.file);
+    if (id.isValid())
+      manager.getSLocEntry(id).getFile().getContentCache().SourceLineCache = {};
+    pp.getHeaderSearchInfo().getFileInfo(backup.file) = backup.header;
+    if (backup.included)
+      pp.getIncludedFiles().insert(backup.file);
+    else
+      pp.getIncludedFiles().erase(backup.file);
+  }
+
+  void revert(const MacroChange &change) {
+    auto &pp = compiler.getPreprocessor();
+    if (change.previous) {
+      if (pp.getMacroInfo(change.identifier) != change.previous)
+        pp.appendDefMacroDirective(change.identifier, change.previous);
+    } else if (pp.getMacroInfo(change.identifier)) {
+      undefine(change.identifier);
+    }
+  }
+
+  // Undo the backups and macro changes made since `to`, newest first.
+  void rollback(const Checkpoint &to) {
+    while (journal.size() > to.journal) {
+      revert(journal.back());
+      journal.pop_back();
+    }
+    while (backups.size() > to.backups) {
+      restore(backups.back());
+      backups.pop_back();
+    }
+  }
 
   explicit Impl(clang::CompilerInstance &compiler) : compiler(compiler) {}
 
@@ -89,13 +159,32 @@ struct SourceReload::Impl {
     files[path] = manager.getBufferData(file_id).str();
   }
 
+  // A file can be reached under several spellings: a relative include typed at
+  // the prompt and the absolute path a source file finds for the same header.
+  // Entries are keyed by the spelling used when the file was first loaded.
+  std::map<std::string, clang::FileID>::iterator find_loaded(const std::string &path) {
+    auto found = loaded_files.find(path);
+    if (found != loaded_files.end())
+      return found;
+    auto file = compiler.getFileManager().getOptionalFileRef(path);
+    if (!file)
+      return loaded_files.end();
+    auto &manager = compiler.getSourceManager();
+    return std::find_if(loaded_files.begin(), loaded_files.end(),
+                        [&](const auto &entry) {
+                          auto other = manager.getFileEntryRefForID(entry.second);
+                          return other &&
+                                 &other->getFileEntry() == &file->getFileEntry();
+                        });
+  }
+
   void record_skipped(const std::string &path, std::set<std::string> &visited) {
     if (root.empty())
       return;
-    if (!visited.insert(path).second)
-      return;
-    auto loaded = loaded_files.find(path);
+    auto loaded = find_loaded(path);
     if (loaded == loaded_files.end())
+      return;
+    if (!visited.insert(loaded->first).second)
       return;
     record(loaded->second, true);
     for (const auto &child : includes[loaded->second])
@@ -121,10 +210,14 @@ struct SourceReload::Impl {
       auto *macro = pp.getMacroInfo(identifier);
       if (!macro)
         continue;
-      auto filename = manager.getFilename(macro->getDefinitionLoc()).str();
-      if (!files_only || std::find(refreshing.begin(), refreshing.end(),
-                                   filename) != refreshing.end())
-        found.emplace(identifier, macro);
+      // The file name is only needed to select macros of refreshed files.
+      if (files_only) {
+        const auto filename = manager.getFilename(macro->getDefinitionLoc());
+        if (std::none_of(refreshing.begin(), refreshing.end(),
+                         [&](const std::string &file) { return filename == file; }))
+          continue;
+      }
+      found.emplace(identifier, macro);
     }
     return found;
   }
@@ -178,6 +271,28 @@ struct SourceReload::Impl {
         version_source_files(state.compiler, state.refreshing);
       }
     }
+    void MacroDefined(const clang::Token &name,
+                      const clang::MacroDirective *directive) override {
+      if (!state.batch)
+        return;
+      const auto *previous = directive->getPrevious();
+      state.journal.push_back(
+          {name.getIdentifierInfo(),
+           previous ? const_cast<clang::MacroInfo *>(previous->getMacroInfo())
+                    : nullptr,
+           state.spelling_file(directive->getLocation())});
+    }
+    void MacroUndefined(const clang::Token &name,
+                        const clang::MacroDefinition &definition,
+                        const clang::MacroDirective *undef) override {
+      if (!state.batch)
+        return;
+      state.journal.push_back(
+          {name.getIdentifierInfo(),
+           const_cast<clang::MacroInfo *>(definition.getMacroInfo()),
+           state.spelling_file(undef ? undef->getLocation()
+                                     : name.getLocation())});
+    }
     void FileChanged(clang::SourceLocation location, FileChangeReason reason,
                      clang::SrcMgr::CharacteristicKind,
                      clang::FileID) override {
@@ -216,7 +331,10 @@ bool SourceReload::begin(const std::string &root, bool reload,
   state.skipped.clear();
   if (root.empty())
     return true;
-  state.macros = state.active_macros();
+  if (state.batch)
+    state.mark = {state.backups.size(), state.journal.size()};
+  else
+    state.macros = state.active_macros();
   state.modified = true;
   const auto &previous_sources = reload ? state.sources : state.failed_sources;
   auto previous = previous_sources.find(root);
@@ -363,12 +481,18 @@ void SourceReload::finish(bool committed) {
       // committed declarations; edited skipped headers must be refreshed.
       state.pending.insert(state.skipped.begin(), state.skipped.end());
       state.sources[state.root] = state.pending;
+      state.verified.erase(state.root);
       state.failed_sources.erase(state.root);
       state.failed_skipped_sources.erase(state.root);
     } else if (!state.pending.empty()) {
       state.failed_sources[state.root] = state.pending;
       state.failed_skipped_sources[state.root] = state.skipped;
     }
+  }
+  if (committed && state.reloading && state.isolated.count(state.root)) {
+    hide_file_local_names(compiler, *compiler.getASTContext().getTranslationUnitDecl(),
+                          state.root);
+    release_file_local_names(compiler, false);
   }
   version_source_files(compiler, {});
   state.root.clear();
@@ -385,15 +509,125 @@ void SourceReload::finish(bool committed) {
   state.reloading = false;
 }
 
+void SourceReload::begin_batch() {
+  auto &state = *impl_;
+  state.batch = true;
+  state.batch_roots.clear();
+  state.journal.clear();
+  state.root.clear();
+  state.pending.clear();
+  state.skipped.clear();
+  state.mark = {};
+  state.modified = true;
+}
+
+void SourceReload::end_root(bool committed) {
+  auto &state = *impl_;
+  if (!state.batch || state.root.empty())
+    return;
+  if (committed) {
+    // The root's own #define and #undef stay with the root.
+    for (std::size_t i = state.journal.size(); i-- > state.mark.journal;)
+      if (state.journal[i].file == state.root)
+        state.revert(state.journal[i]);
+    state.batch_roots[state.root] = {std::move(state.pending),
+                                     std::move(state.skipped)};
+  } else {
+    state.rollback(state.mark);
+    if (!state.pending.empty()) {
+      state.failed_sources[state.root] = state.pending;
+      state.failed_skipped_sources[state.root] = state.skipped;
+    }
+  }
+  state.mark = {state.backups.size(), state.journal.size()};
+  state.root.clear();
+  state.pending.clear();
+  state.skipped.clear();
+  state.refreshing.clear();
+  state.unreadable.clear();
+}
+
+void SourceReload::end_batch(bool committed) {
+  auto &state = *impl_;
+  if (!state.batch)
+    return;
+  end_root(false);  // a root still open did not finish
+  state.batch = false;
+  auto roots = std::move(state.batch_roots);
+  state.batch_roots.clear();
+  std::set<std::string> recorded;
+  for (const auto &[root, files] : roots) {
+    for (const auto &entry : files.first)
+      recorded.insert(entry.first);
+    for (const auto &entry : files.second)
+      recorded.insert(entry.first);
+  }
+  if (!committed) {
+    state.rollback({});
+    for (const auto &[path, previous] : state.loaded_backups) {
+      if (previous)
+        state.loaded_files[path] = *previous;
+      else
+        state.loaded_files.erase(path);
+    }
+    for (auto &[root, files] : roots)
+      if (!files.first.empty()) {
+        state.failed_sources[root] = std::move(files.first);
+        state.failed_skipped_sources[root] = std::move(files.second);
+      }
+  } else {
+    // Files that were included but not entered keep their earlier state.
+    for (auto backup = state.backups.rbegin(); backup != state.backups.rend();
+         ++backup)
+      if (!recorded.count(backup->file.getName().str()))
+        state.restore(*backup);
+    for (auto &[root, files] : roots) {
+      files.first.insert(files.second.begin(), files.second.end());
+      state.sources[root] = std::move(files.first);
+      state.verified.erase(root);
+      state.failed_sources.erase(root);
+      state.failed_skipped_sources.erase(root);
+      state.isolated.insert(root);
+    }
+  }
+  version_source_files(state.compiler, {});
+  state.backups.clear();
+  state.loaded_backups.clear();
+  state.journal.clear();
+  state.mark = {};
+  state.root.clear();
+  state.modified = false;
+}
+
 std::vector<std::string> SourceReload::changed_sources() const {
   std::vector<std::string> result;
+  // Time before any stat, so a file that changed just before this check is
+  // never trusted by its stamp alone (see stamp_settled).
+  const auto checked_at = std::chrono::system_clock::now();
+  std::unordered_map<std::string, std::optional<FileStamp>> stamps;
+  stamps.reserve(impl_->sources.size() * 2);
+  const auto stamp_of = [&](const std::string &path) -> const std::optional<FileStamp> & {
+    auto found = stamps.find(path);
+    if (found == stamps.end())
+      found = stamps.emplace(path, stat_file(path)).first;
+    return found->second;
+  };
   for (const auto &[root, files] : impl_->sources) {
+    auto &known = impl_->verified[root];
     for (const auto &[path, contents] : files) {
+      const auto &stamp = stamp_of(path);
+      const auto trusted = known.find(path);
+      if (stamp && trusted != known.end() && trusted->second.settled &&
+          trusted->second.stamp == *stamp)
+        continue;
       auto current = llvm::MemoryBuffer::getFile(path);
       if (!current || (*current)->getBuffer() != contents) {
         result.push_back(root);
+        known.erase(path);
         break;
       }
+      if (stamp)
+        known[path] = {*stamp, stamp_settled(*stamp, checked_at)};
     }
   }
   return result;

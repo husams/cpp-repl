@@ -168,9 +168,33 @@ that separate destructor-emission issue.
 ## Run
 
 ```sh
-./build/cpp-repl                 # any arguments are compiler flags:
-./build/cpp-repl -std=c++20 -Iinclude
+./build/cpp-repl [options] [script.repl] [-- compiler flags]
+./build/cpp-repl -std=c++20 -Iinclude        # unknown options are compiler flags
+./build/cpp-repl setup.repl                  # run a script, then exit
+./build/cpp-repl -e 'int x = 6;' -e 'x * 7'  # run inputs, then exit
 ```
+
+`--help` and `--version` describe cpp-repl itself (the version line also names
+the Clang/LLVM it is built on). Options: `-e`/`--eval <input>` (repeatable; C++ or
+a `%command`), `--interactive` (stay in the REPL after a script or `-e`),
+`--no-startup` (skip the `.cpp-repl/` startup scripts), `--restore` (see
+[Session record](#session-record-restore-and-control)), `--json` (same section) and
+`--history-size <n>`.
+A script or `-e` run prints no banner, stops at the first failing input and exits
+with status 1; a usage error exits with 2.
+
+How the arguments are split, left to right: `--` ends option parsing, and
+everything after it is a compiler flag. Otherwise an argument is one of
+cpp-repl's own options, or a compiler flag, or the script. Clang's own option
+table decides what a compiler flag is and how many arguments it takes, so
+`-I dir`, `-isystem dir`, `-include file`, `-x c++` and `-Xclang arg` keep their
+value out of the script slot, exactly as they did when every argument went to
+the compiler. The script is the one remaining word that ends in `.repl`; any
+other bare word is an error. Remaining ambiguity: a flag that Clang's table does
+not know and that takes a separate value (`--frob x.repl`) cannot be told from a
+switch followed by a script, so write `--frob=x.repl` or put it after `--`.
+cpp-repl's own spellings (`-e`, `-h`, `--version`, ...) win over a compiler flag
+of the same name; use `--` to pass such a flag to the compiler.
 
 REPL commands start with `%` or `!`, and `$option` queries a session setting.
 Other input is C++: it is highlighted, then compiled and run by the interpreter.
@@ -201,6 +225,10 @@ when its output is one argument containing spaces, using the destination
 command's quoting rules. Multiple blocks run left to right. Captured output is
 never expanded again. Ordinary C++ input and existing `cpp` backtick bodies
 keep their literal contents; substitutions belong outside those bodies.
+A substitution may produce at most 16 MiB; a longer output is an error and the
+command does not run. Symbol names and regex filters given to `%syminfo`,
+`%type`, `%asm`, `%ir`, `%ast`, `%libs`, `%libinfo` and `%symbols` may be at most 16,384
+characters.
 
 `%type <symbol>` prints a declared type without evaluating the symbol. Functions
 use `(parameter types) -> return type`; a bare overloaded name prints one line
@@ -234,7 +262,9 @@ A leading `!` selects the shell; parenthesize a C++ negation, such as `(!x)`.
   blanks. A path containing `/` is opened directly; otherwise each
   `%add-path` dir is tried, then the system lookup, as `<name>`,
   `lib<name>.dylib` and `lib<name>.so` (e.g. `%lib z c++`). No argument lists
-  the loaded libraries.
+  the loaded libraries. A FIFO or other non-regular file, and an ELF file cut
+  off before the end of a loadable segment, is rejected with an error instead of
+  hanging or crashing the process.
   The native loader is tried first. If dependencies are missing, LLVM reads
   their names and the REPL tries the requesting library's directory, then
   `%add-path` directories, recursively. This supports sibling and nested
@@ -264,6 +294,18 @@ A leading `!` selects the shell; parenthesize a C++ negation, such as `(!x)`.
   flags. For a file, this replaces its database options and previously added
   file flags; global flags still apply. Supplying no flags clears that scope;
   an empty file replacement uses only global and built-in platform settings.
+  Compile options can change the language standard upward, exception and RTTI
+  support, `-fms-extensions`, struct packing, enum size, floating-point and
+  visibility options, and similar settings, because Clang reads them for each
+  input. Settings that Clang fixes when a session starts are rejected, by
+  `%set-compile-opts` and `%add-compile-opt` with a message, and for a file
+  from the compilation database by failing that `%add`: the source language
+  (`-x c`, `-x objective-c++`, OpenCL, CUDA), `-fopenmp`, `-fmodules`,
+  sanitizers, `-fno-builtin`, `-ffreestanding`, `-fms-compatibility`,
+  `-funsigned-char`, `-fshort-wchar`, `-mlong-double-*`, the exception-handling
+  model, and a standard below C++11. Start cpp-repl with such flags on its
+  command line to use them for the whole session; a global `%set-compile-opts`
+  that would drop one of them is rejected too, so use `%add-compile-opt`.
   Changes affect future compilation, including interactive C++ and hook
   bodies for globals. Existing declarations, objects, and compiled hooks
   remain in the session; added files are not automatically recompiled.
@@ -378,8 +420,12 @@ A leading `!` selects the shell; parenthesize a C++ negation, such as `(!x)`.
   the session unchanged. An editor failure does not run the file; temporary
   files are also deleted on editor, read, or compilation failure. Edited input
   is retained in the session, not registered as a file for `%add` or `%reload`.
+  It is recorded as one C++ input, so `%history`, `%save`, `%undo` and
+  `--restore` see it. `--json` refuses `%edit`, because the output stream and
+  the terminal are not the editor's. It is never paged.
 
-- `%add [path ...]` - parse and run C++ source files in the session, as if
+- `%add [file|dir|glob ...] [--recursive] [--exclude <regex>] [--from-db] [--dry-run] [--keep-going] [--verbose] [--with-main] [--no-probe]` -
+  parse and run C++ source files in the session, as if
   each were `#include`d. Diagnostics then point into the file, and its own
   `#include "..."` lines resolve next to it. Each file can be added once. Its
   functions, variables and classes can be used, completed and shown with
@@ -403,6 +449,8 @@ A leading `!` selects the shell; parenthesize a C++ negation, such as `(!x)`.
   `.cc`, `.cxx`, and other C++ extensions. Files without a matching entry or
   same-directory fallback use the REPL's normal options; missing files still
   report an error.
+  The database is indexed by file and by directory when it is loaded, so adding
+  thousands of files does not search every entry for each one.
   Include directories, definitions/undefinitions, language settings such as
   `-std=c++20`, forced includes, and macro includes apply while adding that
   file. Relative paths resolve against the compile command's directory;
@@ -418,10 +466,57 @@ A leading `!` selects the shell; parenthesize a C++ negation, such as `(!x)`.
   See the [compilation database example](examples/compilation-database/README.md)
   for a checked demo of per-file entries, same-directory fallback, and choosing
   an entry as the session defaults.
+
+  **Block add.** More than one operand, a directory, a glob (`src/*.cpp`) or any
+  option adds the files as one batch, instead of one at a time. A single plain
+  file behaves as before. Directories give their C++ sources
+  (`.cpp .cc .cxx .c++ .cp .C`), sorted; `--recursive` descends into
+  subdirectories (not `.dot` ones), `--exclude` drops paths matching a regex
+  (`--exclude "_test|_fuzzer"`), and `--from-db` takes the translation units
+  `compile_commands.json` lists under the given directories (all of them with
+  no directory). Files that define `main` are skipped with a note unless
+  `--with-main`. `--dry-run` prints the file list and how it groups by compile
+  options, and adds nothing.
+
+  The batch parses every file first, each as its own input so diagnostics and
+  `%reload` keep working and shared headers are parsed once. It then checks
+  undefined symbols against the whole batch, the session and loaded libraries,
+  links the files into one module and runs it. File order does not matter,
+  files can call each other in both directions, and static initializers run in
+  list order. Files with identical compile options share one options scope.
+
+  Names a file declares without external linkage (`static` functions and
+  variables, anonymous-namespace members, file-scope typedefs, `using
+  namespace`) belong to that file: two files can each define `static int
+  scale()`, and each calls its own. These names are not visible at the prompt
+  afterwards, nor to the other files, nor when one file is reloaded; use a
+  plain `%add <file>` to expose one file's internals. Macros a file defines
+  itself do not leak into the next file either.
+
+  Without `--keep-going`, one failing file fails the whole command and the
+  session is left as it was. With it, the files that load are kept, and files
+  that need a failed file are reported as failed too. The summary reads
+  `added 187 of 200 files (13 failed)` with the first error of each failed
+  file, parse errors before missing symbols; `--verbose` prints every
+  diagnostic as it happens. By default a trial pass first parses the files in
+  a forked child process, so a file that Clang rejects, or crashes on, cannot
+  damage the session (Clang's recovery from a rejected input can lose system
+  typedefs such as `uint8_t`). `--no-probe` skips it: the files are parsed
+  once, and a failure relies on that recovery. An `#include` that no search
+  directory can satisfy is reported without parsing the file, and so is a file
+  that uses a `thread_local` variable only a native library defines (such as
+  `std::call_once` with libstdc++), which the JIT cannot link. Limit: a class
+  whose first non-inline virtual function is defined in an added file cannot
+  be used at the prompt afterwards (`duplicate definition of symbol
+  '_ZTV...'`), the same as after a single `%add`.
 - `%reload [path ...]` - reread previously added C++ files and their user
   headers, using each file's current compile options. With no arguments it
   reloads all added files. Edits are also detected automatically before the
   next C++ input; there is no background execution while you are editing.
+  A file whose size, inode, modification time and change time are unchanged since
+  its text was last compared is not read again, so many added files cost a
+  `stat` each per input; a file changed within the last two seconds is compared
+  by content until it ages past that margin.
   Syntax or unresolved-symbol errors preserve the last working definitions
   and macros. Initializers run again on a successful reload; external effects
   from executed C++ cannot be undone.
@@ -474,6 +569,8 @@ A leading `!` selects the shell; parenthesize a C++ negation, such as `(!x)`.
 - `%restore [signature [in <caller signature>]]` - remove the selected function or method's mock and
   both hooks together, restoring calls to its original body. Without a signature,
   remove all mocks and hooks in the session.
+- `%try <C++ code>` - run one line of C++ in a forked child so a crash or its side effects never
+  reach the session; see [Faults in executed code](#faults-in-executed-code).
 - `%hooks` - list all active mocks and hooks with their kind (`%mock`, `%pre`
   or `%post`), registered signature and full original C++ body in `cpp\`...\``
   syntax. Multiline bodies preserve their whitespace and comments. Cleared and
@@ -515,6 +612,30 @@ A leading `!` selects the shell; parenthesize a C++ negation, such as `(!x)`.
   images without available function bounds produce an explicit diagnostic.
   Disassembly uses symbol bounds, including any trailing alignment padding,
   and does not stop at the first return instruction.
+- `%ir <symbol>` - print the LLVM IR Clang generates for a function or method
+  defined in the session: a header line (`IR: add (int, int) -> int`), the
+  `define ... { ... }` text, then the attribute groups, string constants and
+  metadata it refers to. Names resolve as for `%asm`: a plain name shows all
+  overloads, a typed signature, `Class::method` or a mangled name selects one.
+  The IR is emitted again from the retained AST into a module of its own, so
+  nothing is stored per input, the JIT is not touched and the function is not
+  called; it equals the body handed to the JIT before hook routing is added.
+  It works for functions from included headers and `%add` sources (also the
+  batch form), for inline functions and members that nothing has used yet, and
+  for constructors and destructors (shown as the base-object variant, `C2`/`D2`,
+  when Clang emits no separate complete-object one). Of a redefined function
+  it shows the current definition. A function with a `%mock`, `%pre` or `%post`
+  hook shows its original body and lists the hooks, with the code symbol
+  `%asm` disassembles. Mangled names inside the IR keep the
+  `__cpp_repl_version_N` namespace that carries redefinitions. Function
+  templates have IR only per instantiation; declared-only functions and
+  symbols that live in a loaded library report that there is no IR (use
+  `%asm` for the latter).
+- `%ast <symbol>` - dump Clang's AST of a declaration: a function or method
+  (the definition with its body when there is one), a class, variable or alias.
+  Names resolve as for `%ir`. Colours follow `NO_COLOR`, `%set theme` and the
+  terminal like other inspection output. A namespace is not dumped (name a
+  member), and library-only symbols have no AST.
 - `%syminfo <symbol>` (also `%info`) - inspect a qualified C++ name (such as `Calculator::add`),
   a mangled name, or a JIT symbol. Shows aligned fields for the declaration,
   type, linkage, definition, source location and available address. Functions
@@ -691,7 +812,7 @@ A leading `!` selects the shell; parenthesize a C++ negation, such as `(!x)`.
   [The virtual-method example](examples/unresolved-virtuals/README.md) provides
   manual tests for a non-pure virtual method and a concrete override, both called
   by one unchanged native library after startup definitions.
-- `%symbols [all] [undefined] [lib <regex>] [name <regex>]` - list loaded native exports
+- `%symbols [all] [undefined] [lib <regex>] [name <regex>] [max <count|all>]` - list loaded native exports
   and emitted session functions/globals as demangled, fully qualified C++ names
   only, one per line, with no columns or counts.
   Add `undefined` to list unresolved user declarations and unresolved imports
@@ -705,6 +826,14 @@ A leading `!` selects the shell; parenthesize a C++ negation, such as `(!x)`.
   `/usr/local/opt/` (plus Linux's virtual runtime image).
   The `all`, `lib` and `name` options can appear in any order; filters still apply
   with `all`. A `lib` filter alone does not reveal system libraries.
+  Only the first 1000 names are listed, followed by a `... N more` line; `max 50`
+  changes the count and `max all` (or `max 0`) lists everything. The export
+  table and demangled names of each library are kept in memory (about 320 bytes
+  per export with long C++ names, 120 MB for 380,000) until the library is unloaded
+  or its file changes, so repeated `%symbols`, `%syminfo` and `%asm` do not parse
+  the library again.
+  Tab after `%syminfo` or `%asm` also completes the exports of loaded libraries,
+  one scope at a time (`big::` before `big::module::`), even without headers.
   Use `lib '<session>'` to select session definitions.
 - `%help` - list the commands.
 - `%quit` - exit (Ctrl+D also exits; plain `quit`/`exit` are C++ input).
@@ -716,8 +845,10 @@ lib       := "%lib" { path }
 libs      := "%libs" [ "all" ] [ regex ]
 paths     := "%paths"
 libinfo   := "%libinfo" library
-add       := "%add" { path }
 edit      := "%edit"
+add       := "%add" { path | option }
+option    := "--recursive" | "--from-db" | "--dry-run" | "--keep-going" | "--verbose"
+            | "--with-main" | "--no-probe" | "--exclude" regex
 reload    := "%reload" { path }
 compile-opts := "%compile-opts" [ file ]
 add-compile-opt := "%add-compile-opt" [ file ] flag { flag-or-value }
@@ -729,15 +860,19 @@ members   := ("%methods" | "%fields") name [ "access" access ]
 access    := "public" | "private" | "protected" | "all"
 hook      := ("%mock" | "%pre" | "%post") signature [ "in" signature ] "cpp`" body "`"
 restore   := "%restore" [ signature [ "in" signature ] ]
+try       := "%try" cpp-code                   single physical line
 hooks     := "%hooks"
 info      := "%info" symbol
 syminfo   := "%syminfo" symbol
 type      := "%type" symbol
 asm       := "%asm" symbol
+ir        := "%ir" symbol
+ast       := "%ast" symbol
 shell     := "!" shell-command                 single physical line
 demangle  := "%demangle" symbol
 define    := "%define" (symbol | signature) "cpp`" (initializer | body) "`"
 symbols   := "%symbols" [ "all" ] [ "undefined" ] [ "lib" regex ] [ "name" regex ]
+             [ "max" (count | "all") ]
 add-path  := "%add-path" path { ":" path }     blanks around ':' are allowed
 help      := "%help"
 quit      := "%quit"
@@ -770,7 +905,8 @@ and deduplicated; a filter with no matches produces an empty list.
 
 Lists and detail blocks use terminal colors automatically. Labels are aligned,
 names/labels are cyan, addresses are yellow, and resolved states are green.
-Piped output contains no color escapes; `NO_COLOR` or `TERM=dumb` disables color.
+Piped output contains no color escapes; `NO_COLOR` (set to a non-empty value),
+`TERM=dumb` or `%set theme = none` disables color (see [Colors and themes](#colors-and-themes)).
 Symbol kinds belong in `%syminfo`, keeping list output easy to copy.
 
 Reference sites are explicitly partial: parsed source expressions, native import
@@ -854,7 +990,9 @@ function pointers and virtual calls within the session. Failed updates keep
 the previous hooks active.
 Use `%restore twice(int x)` to clear all three at once; it also succeeds if
 the selected target already has no hooks. Restoring one overload leaves other
-overloads unchanged. Bare `%restore` clears every mock and hook in the session;
+overloads unchanged. After a function is redefined, callers compiled earlier
+still reach its previous definition; `%restore` clears the hooks on those
+earlier definitions too. Bare `%restore` clears every mock and hook in the session;
 functions, objects and other session declarations remain available.
 The interpreter disables function inlining to preserve these call boundaries,
 including when compiler optimization is requested.
@@ -983,8 +1121,24 @@ session's global scope and accesses members using ordinary C++ access rules.
   operands and shell blocks keep their existing colors. Unresolved or incomplete
   constructs retain lexical coloring; buffers larger than 64 KiB use lexical
   coloring alone. Repaints reuse results until the buffer, session or flags change.
-  Analysis currently runs synchronously; large sessions or header-heavy edited
-  input can delay a repaint.
+  Analysis runs on a background thread (`src/editor_background.*`), so typing
+  never waits for it: after a pause the editor asks for the semantic colors and
+  call signatures of the current text, shows lexical colors until they arrive,
+  and repaints when they do. A key press drops the request in flight. The worker
+  only reads the session while the prompt is idle; Tab and Enter stop it first,
+  and the line is never executed while it runs. Tab on a large namespace imports
+  only the declarations that start with what was typed.
+- **Errors while typing**: after the same pause, the first error in the line is
+  underlined in red and its message appears after the line in gray (for example
+  `error: use of undeclared identifier 'total'`). Unfinished input is not flagged:
+  nothing at the last typed token or after it, nothing inside a call whose
+  arguments the cursor is in, and no error that only exists because a later
+  input may redefine what the session holds (redefinitions and the ambiguity
+  between the old and new declaration). The mark follows edits made before it or
+  after its statement, and goes away as soon as the statement it is in is edited,
+  until the next analysis decides. It is not shown when a declaration the
+  analysis needs could not be imported, and it never reaches the submitted line
+  or the history.
 - **Multiline**: Enter is bound to a handler that inserts a newline in the same
   buffer while the input is incomplete (open `() [] {}`, unterminated
   string/char/raw string, open `/*`, trailing `\` in a `#` line, or a line
@@ -1055,8 +1209,26 @@ session's global scope and accesses members using ordinary C++ access rules.
   `>`; ordinary C++ angle brackets retain normal typing. Quotes, escapes, comments,
   raw strings and numeric separators keep their C++ meaning. Pairing applies to C++ input
   and embedded C++ command bodies; shell and path operands retain normal typing.
-- Semantic colors and parameter hints appear after a short pause in typing;
-  lexical colors remain immediate and Tab completion runs on demand. Function
+- **Syntax colors**: keywords, types, literals, comments, operators and
+  brackets (by depth) are colored as you type. `[[attribute]]` names, the
+  directive, include path and macro name of a `#` line, and user-defined
+  literal suffixes (`"text"s`, `5_km`) each have their own color. Keywords follow
+  the session's language standard: `concept`, `requires`, `consteval`, `constinit`
+  and `co_await`/`co_return`/`co_yield` are keywords only from C++20, so start
+  with `-std=c++20` to see them; `final` and `override` are keywords only where
+  they are specifiers. The bracket next to the cursor and its partner are
+  underlined and bold; brackets inside strings and comments are ignored.
+- **Auto-indent**: Enter inside an unfinished block indents the new line two
+  spaces per open bracket. Enter between the pair the editor inserted for `{`
+  opens it (`{`, an indented empty line, `}`), and typing `}` closes that block
+  and lines it up. Text pasted without bracketed-paste support arrives as one
+  burst and keeps its own indentation. Commands, their `cpp` ` and shell blocks,
+  and the inside of string literals, raw strings and comments are never indented.
+  Enter on an unfinished block still continues while only the block's `}`
+  follows the cursor; move to the last line (Down, then End) to submit it
+  without typing `}`.
+- Semantic colors and parameter hints appear after a short pause in typing
+  (`%set hint_delay`); lexical colors remain immediate and Tab completion runs on demand. Function
   addresses and `using` declarations complete names without inserting a call.
 - Before the interactive prompt, the editor caches the initial sequence of
   successful preprocessor-only inputs (such as startup `#include` directives)
@@ -1066,20 +1238,127 @@ session's global scope and accesses members using ordinary C++ access rules.
   `~/.cache/cpp-repl/editor-pch` when `XDG_CACHE_HOME` is unset. Compiler settings,
   working directory and header contents identify the cache. If a captured header
   changes during a session or Clang rejects the cache, the editor falls back to
-  importing the existing session declarations. Editor analysis remains synchronous.
-- History persists in `./.replxx_history`; Ctrl+L clears the screen; Ctrl+D
-  (or `%quit`) exits.
+  importing the existing session declarations. Headers typed at the prompt after
+  startup are not part of the cache, so each analysis imports the declarations it
+  touches (a few hundred milliseconds for standard headers); the worker thread
+  keeps that off the typing path.
+  The manifest next to each cached PCH records the size, inode and modification
+  and change times of the PCH and of every header it depends on. After one start
+  has proved the contents by hash, later starts trust an unchanged stamp
+  instead of reading and hashing the files; the first start after a build, or
+  after a file changed within two seconds, still hashes. Cached files are kept
+  within 1 GiB and 30 days of use (the PCH of the current start and anything used
+  in the last ten minutes are never removed). Set `CPP_REPL_PCH_CACHE_MAX_MB` or
+  `CPP_REPL_PCH_CACHE_MAX_AGE_DAYS` to change these limits; `0` disables one.
+- Ctrl+L clears the screen; Ctrl+D (or `%quit`) exits.
+  If the output pipe closes (`cpp-repl | head`), the session stops after the
+  current input instead of being killed by `SIGPIPE`.
+- Line history persists between sessions, only when input is a terminal (a piped
+  run neither reads nor writes it). It is `.cpp-repl/history` in the nearest
+  project `.cpp-repl` directory (not `~/.cpp-repl`), otherwise `history` under
+  `$XDG_STATE_HOME/cpp-repl/` (default `~/.local/state/cpp-repl/`). Add
+  `.cpp-repl/history` to the project's ignore file. The size is 1000 lines unless
+  `--history-size <n>` or `CPP_REPL_HISTORY_SIZE` says otherwise (0 keeps none);
+  `%set history_size = <n>` changes it for the running session.
+  History written by earlier versions as `./.replxx_history` is read once, when
+  the new file does not exist yet, and is never written or deleted. Ctrl+L
+  clears the screen; Ctrl+D (or `%quit`) exits.
+
+### Session record, restore and control
+
+`%help` lists the commands by topic within 80 columns; `%help <command>` shows
+the grammar, a description and an example. A mistyped command or `%set` key
+suggests the nearest name (`%hlep` offers `%help`).
+
+Every input accepted at the prompt is recorded in the session. `%history [n|all]`
+lists the last n (default 20), and `%save <file.repl> [--force]` writes them as a
+script that `%source` or `cpp-repl file.repl` replays. Failed inputs, queries
+(`%class`, `%info`, `%libs`, ...) and the session commands themselves are not
+recorded; `! shell` lines are listed but never written to a saved script or
+replayed. A command with ``shell`` substitutions is recorded as the text that ran,
+so replays do not run the shell again. `%time <input>` runs C++ and prints the
+elapsed wall time, compilation included; it is recorded as the plain input.
+`%vars` lists the variables that user code defined, with their types.
+
+In a terminal session each input is also appended to
+`$XDG_STATE_HOME/cpp-repl/sessions/<directory>/current.journal` before it runs,
+and marked finished afterwards. If the process dies (a crash, a closed terminal,
+`kill`), the next start in the same directory says so and offers
+`%restore-session` (or start with `cpp-repl --restore` to replay before the first
+prompt). A clean exit with `%quit` or Ctrl+D removes the journal. Restore replays
+the finished, successful inputs through the same path as the prompt, skips the
+input that was running when the session ended (and says which), reports inputs
+that had failed, stops at the first replayed input that fails, and journals the
+replayed inputs again. Replay differs from the original when: a file given to
+`%add`, `%source`, `%reload` or `%lib` changed since it was recorded (a warning
+names it); the C++ read the environment, time, random numbers or files; an input
+that failed originally had a partial effect; `! shell` lines are skipped; or the
+output of a `` `shell` `` substitution contained a pair of backticks. Records are
+written to the file before the input runs, so they survive the process dying but
+are not synced to disk, and a second cpp-repl in the same directory runs without
+a journal. The journal also survives `exit(0)` called from C++, which cpp-repl
+cannot tell from a crash.
+
+`%undo [n]` removes the last n accepted C++ inputs without restarting. It
+refuses, with the reason, whenever the input could leave something behind:
+statements and expressions (their effects cannot be taken back), preprocessor
+directives, commands, definitions that replaced or overloaded an earlier name,
+initializers that run code, variables with destructors (these would run at exit
+on freed code), and active hooks. It is meant for a function, class or plain
+variable defined by mistake. `%reset` restarts cpp-repl with an empty session
+(the process runs itself again with its original arguments, without `--restore`;
+terminal sessions only). It is the general way back; startup scripts and `-e`
+inputs run again.
+
+`cpp-repl --json` runs the script, the `-e` inputs, or else the inputs piped to
+stdin (split like `%source` does: a line continues while a C++ or command block is
+open) and prints one JSON object per line instead of the normal output:
+
+```text
+{"index":2,"input":"x * 7","ok":true,"stdout":"(int) 42\n","stderr":"","ms":7.58}
+```
+
+`stdout` and `stderr` hold what that input alone printed, including the value
+display, program output and compiler diagnostics. A failed input does not stop the
+run; the exit status is 1 if any failed. When startup scripts exist, one
+`{"event":"startup",...}` object comes first. An input left open (for example
+`int f(`) swallows the lines after it and is reported as incomplete at the end of
+the stream; with `-e`, every input stands alone.
+
+### Long listings and the pager
+
+At the prompt, the output of a listing or inspection command that is longer
+than the terminal is shown through a pager: `$PAGER`, or `less -FRX` when it
+is not set (colours are kept and the text stays on screen after you quit). The
+height and width are read from the terminal when the command runs, and wrapped
+lines count. It applies to `%help`, `%class`, `%methods`, `%fields`, `%info`,
+`%syminfo`, `%type`, `%asm`, `%ir`, `%ast`, `%symbols`, `%hooks`, `%history`,
+`%vars`, `%libs`, `%libinfo` and `%compile-opts`. It never applies to
+error messages (a command that fails prints as usual), to values or to the
+output of the C++ you run, to commands that act or print progress (`%add`,
+`%lib`, `%reload`, `%define`, `%time`, `!` and the rest), to `%source` and
+startup scripts, to `-e` inputs, `--json`, or a run whose input or output is
+not a terminal. An empty `$PAGER`, a pager that cannot be found, `TERM=dumb` or
+a terminal of unknown size give plain output without a message. Ctrl+C is
+left to the pager while it runs, and quitting it early (`q`) is not an error.
+`%set pager = off` turns paging off.
 
 ### Session options
 
-Use `%set <option> = true|false` to change an option and `$option` to show its
-current value. Tab completes option names and boolean values. Unknown options
+Use `%set <option> = <value>` to change an option and `$option` to show its
+current value. Tab completes option names and values. Unknown options
 and invalid assignments report an error without changing session settings.
 
 | Option | Default | Behavior |
 | --- | --- | --- |
 | `print_values` | `true` | Print non-void expression values, including calls and assignments ending in `;`; `false` mutes automatic result output. |
 | `keep_hints` | `true` | Retain gray call annotations after Enter; `false` removes them from the submitted line while keeping editing hints. |
+| `theme` | `dark` (`none` with `NO_COLOR` or a non-terminal stdout) | `dark`, `light` or `none`; see [Colors and themes](#colors-and-themes). |
+| `hint_delay` | `160` | Milliseconds of quiet before semantic colors and parameter hints appear, `0` to `5000`. `0` analyzes on every keystroke. |
+| `print_depth` | `3` | Nesting levels of a printed value before an aggregate shows `{...}` (1 to 100000). |
+| `print_elements` | `100` | Elements shown of an array or container before `… +N more` (1 to 100000). |
+| `pager` | `auto` | `auto` shows a listing longer than the screen through the pager (see [Long listings](#long-listings-and-the-pager)); `off` prints everything directly. |
+| `history_size` | `1000` (or `--history-size`) | Lines of line history, `0` to `999999999`; the same limits as `--history-size`. Applies to the live history at once; a smaller size drops the oldest lines, and `0` keeps none (the history file is then left unwritten). A session started with `--history-size 0` never writes the file, whatever is set later. |
 
 ```text
 cpp-repl> int add(int a, int b) { return a + b; }
@@ -1103,12 +1382,95 @@ Options apply immediately within the session. Put `%set` commands in startup
 `.repl` files to reuse your preferences in later sessions; `$option` is a standalone
 query, rather than substitution inside C++ source.
 
+### Printing values
+
+A value is printed by its type, reading the object's memory; no user code runs for
+arrays, structs, enums and pointers.
+
+```text
+cpp-repl> struct P { int x; double y; std::string name; }; P p{1, 2.5, "pt"};
+cpp-repl> p
+(P) {x = 1, y = 2.5, name = "pt"}
+cpp-repl> int grid[2][2] = {{1, 2}, {3, 4}};
+cpp-repl> grid
+(int[2][2]) {{1, 2}, {3, 4}}
+cpp-repl> std::map<std::string, std::vector<int>> m{{"a", {1, 2}}};
+cpp-repl> m
+(std::map<std::basic_string<char>, std::vector<int>>) {"a": {1, 2}}
+cpp-repl> wchar_t w = L'a';
+cpp-repl> w
+(wchar_t) 97 L'a'
+```
+
+Characters show their code and literal, enums their enumerator, `__int128`,
+`_Float16`, `__float128`, `_BitInt` and complex values their number. `std::string`,
+`string_view`, `vector`, `array`, `deque`, `list`, `forward_list`, `set`, `map`, their
+`multi`/`unordered` forms, `pair`, `tuple`, `optional`, `variant`, smart pointers,
+`bitset`, `complex` and similar standard types print their contents. The first
+print of a given standard type compiles a small helper into the session (about
+15 ms); later prints reuse it. A helper that faults on a damaged container prints
+`<fault while printing>` instead of ending the session. Output is bounded by
+`print_depth`, `print_elements` and a total length of 4000 characters. User-defined
+containers print as their fields; `operator<<` is not called.
+
+### Colors and themes
+
+`%set theme = dark|light|none` recolors everything cpp-repl draws: the prompt,
+syntax and semantic colors, `%command` grammar, hints and the selection menu,
+and `%info`-style output. `dark` is the original 16-color palette. `light` uses
+fixed xterm 256-color entries, each at least 4.5:1 contrast against a white
+background (the unit tests compute this), so it does not depend on the terminal's
+own color scheme. `none` produces no color escapes: ghost text and hints are
+shown dim, the selected menu row and the matching bracket are bold or underlined.
+
+The starting theme is `none` when `NO_COLOR` is set to a non-empty value, when
+`TERM=dumb`, or when stdout is not a terminal; otherwise `dark`. `NO_COLOR` also
+turns off Clang's colored diagnostics. An explicit `%set theme = dark` overrides
+`NO_COLOR`. Put the `%set` in a startup `.repl` file to keep a preference; nothing
+is persisted.
+
 Non-interactive smoke test (ordinary C++ is read line by line; hook blocks
 can span multiple lines):
 
 ```sh
 printf 'int n = 6;\nn * 7\n%%quit\n' | ./build/cpp-repl
 ```
+
+### Faults in executed code
+
+A fault in the code you run does not end the session. An uncaught C++ exception
+prints `error: uncaught exception: <what()>`; SIGSEGV, SIGBUS, SIGFPE, SIGILL,
+SIGTRAP and SIGABRT (including stack overflow, `abort()` and failed `assert`s) print
+`error: execution stopped by signal N (...)`. The input is dropped, except that
+an input that threw keeps what it ran up to the throw (a variable defined before
+the `throw` stays). A signal skips destructors and can leave a lock held, so the
+message says the session state may be inconsistent.
+
+- Ctrl+C while code is running stops it and returns to the prompt. At the prompt
+  it still cancels the line.
+- The guard covers the input's execution, value printing and destruction, hook
+  and mock bodies, `%source` and startup scripts, static initializers of `%add`ed
+  files, and `%lib` constructors. A fault on a thread your code created, or
+  while no input is running, still ends the process.
+- `exit(n)`, `_exit(n)` and `_Exit(n)` called by your code save the history and
+  end the session with status `n`. At `%quit` and EOF the history is saved first,
+  then the session's objects are destroyed under the guard; a fault there (an
+  unjoined `std::thread` object, for instance) is reported and the process ends.
+- A crash inside Clang while parsing, or an LLVM fatal error, drops that input and
+  marks the session degraded: Clang's state may be damaged, so the first such
+  report says so, and the process exits without teardown (the history is saved).
+  Input nested more than 512 brackets deep is refused before parsing.
+- A control statement whose last statement has no `;` (`if (x) y`, `while (x) y`,
+  `for (...) y`, `do y; while (x)`) gets the `;` added. Clang itself crashes on these.
+- `return` inside a top-level `{ }`, `if`, `for`, `while`, `switch`, `do` or `try`
+  is refused: the interpreter ignores it, so `for (;;) { return; }` would never
+  end. `return` inside a lambda, function or class body is fine.
+- `%try <C++ code>` runs one line of C++ in a forked child. A crash, an endless loop
+  (Ctrl+C or a 60 second limit stops it) and every change the code makes stay in the
+  child; the result prints as usual. Use it for code you expect to be dangerous.
+- Invalid inline assembly is reported as an error and the input is dropped.
+- `thread_local` variables work across inputs. Their destructors run when the
+  session ends.
 
 ## Agent skill
 
@@ -1129,9 +1491,15 @@ can also select it automatically.
 ## Layout
 
 - `src/main.cpp` - creates the interpreter, input loop, history, Ctrl+C/D
+- `src/execution_guard.cpp` - signal, exception and LLVM fatal-error guard around
+  parsing and execution, exit interception, session shutdown
+- `src/input_preparation.cpp` - trailing-statement completion, `return` and
+  nesting-depth checks applied before parsing
 - `src/cpp_interpreter.cpp` - `clang::Interpreter` wrapper: platform flags
   (resource dir, libc++, SDK), execution, value printing, symbol check,
   `%lib` hand-over to the JIT, code completion
+- `src/value_format.cpp`, `src/value_capture.cpp` - value printing by AST type,
+  helpers for standard containers, and the capture of values Clang cannot hold
 - `src/cpp_inspect.cpp` - AST queries: user classes, `%class` synopsis,
   `%methods` / `%fields` member lists and
   layout, member names for completion

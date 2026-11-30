@@ -4,6 +4,8 @@
 #include <string_view>
 
 #include "commands.hpp"
+#include "editor_input.hpp"
+#include "editor_theme.hpp"
 #include "highlight_cpp.hpp"
 
 namespace example {
@@ -32,6 +34,12 @@ void highlight_input(const std::string& input, Replxx::colors_t& colors) {
     return;
   }
   const ParsedCommand cmd = parse_command(input);
+  const Palette& colors_in_use = palette();
+  const Replxx::Color kCommandColor = colors_in_use.command;
+  const Replxx::Color kCommandErrorColor = colors_in_use.command_error;
+  const Replxx::Color kPathColor = colors_in_use.path;
+  const Replxx::Color kSeparatorColor = colors_in_use.separator;
+  const Replxx::Color kClassNameColor = colors_in_use.class_name;
   paint(input, {cmd.name_begin, cmd.name_end}, kCommandColor, colors);
   if (cmd.kind == CommandKind::Set && !cmd.option_name.empty()) {
     paint(input, {cmd.arg_begin, cmd.arg_begin + cmd.option_name.size()}, kClassNameColor, colors);
@@ -71,6 +79,28 @@ void highlight_input(const std::string& input, Replxx::colors_t& colors) {
       colors[offset + i] = part[i];
   }
   if (!cmd.error.empty() && !cmd.incomplete) paint(input, cmd.error_span, kCommandErrorColor, colors);
+}
+
+void highlight_matching_brackets(const std::string& input, std::size_t cursor,
+                                 Replxx::colors_t& colors) {
+  std::string_view code = input;
+  std::size_t base = 0;
+  if (is_command_line(input)) {
+    const ParsedCommand cmd = parse_command(input);
+    if (!cmd.code || cmd.kind == CommandKind::Shell) return;
+    code = std::string_view(input).substr(cmd.code->span.begin,
+                                          cmd.code->span.end - cmd.code->span.begin);
+    base = cmd.code->span.begin;
+  }
+  const std::size_t cursor_byte = utf8_byte_offset(input, cursor);
+  if (cursor_byte < base || cursor_byte > base + code.size()) return;
+  const auto pair = bracket_partner(code, cursor_byte - base);
+  if (!pair) return;
+  const Replxx::Color color = palette().matching_bracket;
+  for (const std::size_t offset : {pair->first, pair->second}) {
+    const std::size_t at = utf8_length(std::string_view(input).substr(0, base + offset));
+    if (at < colors.size()) colors[at] = color;
+  }
 }
 
 }  // namespace example

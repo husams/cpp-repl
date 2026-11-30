@@ -1,5 +1,8 @@
 #include "repl.hpp"
 
+#include <poll.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -13,17 +16,27 @@
 #include "commands.hpp"
 #include "cpp_lexer.hpp"
 #include "editor_call.hpp"
+#include "editor_indent.hpp"
+#include "editor_diagnostic.hpp"
 #include "editor_input.hpp"
+#include "editor_options.hpp"
+#include "editor_theme.hpp"
 #include "editor_ui.hpp"
 #include "highlight_repl.hpp"
+#include "native_symbol_cache.hpp"
 #include "runtime_inspection.hpp"
 #include "session_commands.hpp"
+#include "session_control.hpp"
 
 namespace example {
 
 namespace {
 
 using replxx::Replxx;
+
+// Not a key any terminal sends: replxx key codes above BASE are its own names
+// for special keys, and this one is past all of them.
+constexpr char32_t kAnalysisReadyKey = Replxx::KEY::BASE + 0x7000;
 
 bool starts_with(const std::string& s, std::string_view prefix) {
   return s.compare(0, prefix.size(), prefix) == 0;
@@ -130,7 +143,10 @@ Replxx::completions_t complete(CppInterpreter& cpp, const std::string& input, in
       const auto begin = input.find_first_not_of(" \t", equal + 1);
       const auto typed = begin == std::string::npos ? std::string() : input.substr(begin);
       context_len = static_cast<int>(utf8_length(typed));
-      for (const auto* value : {"true", "false"}) {
+      const auto name = std::string_view(input).substr(
+          cmd.arg_begin, std::min(equal, input.size()) - cmd.arg_begin);
+      const auto trimmed = name.substr(0, name.find_last_not_of(" \t") + 1);
+      for (const auto& value : option_value_candidates(trimmed)) {
         if (starts_with(value, typed)) {
           out.emplace_back(value);
         }
@@ -244,16 +260,25 @@ Replxx::completions_t complete(CppInterpreter& cpp, const std::string& input, in
       }
     }
   } else if (cmd.kind == CommandKind::Class || cmd.kind == CommandKind::Info ||
-             cmd.kind == CommandKind::Type || cmd.kind == CommandKind::Asm || cmd.kind == CommandKind::DefineVariable) {
+             cmd.kind == CommandKind::Type || cmd.kind == CommandKind::Asm || cmd.kind == CommandKind::Ir ||
+             cmd.kind == CommandKind::Ast || cmd.kind == CommandKind::DefineVariable) {
     const std::string typed = input.substr(cmd.arg_begin);
     const auto result = cpp.complete_symbol_name(typed, cmd.kind == CommandKind::Class);
     context_len = static_cast<int>(utf8_length(result.prefix));
-    for (const auto& name : result.names) {
+    auto names = result.names;
+    // A library loaded without headers has no declarations to complete from;
+    // offer its native exports as well.
+    if (cmd.kind == CommandKind::Info || cmd.kind == CommandKind::Asm) {
+      for (auto& name : native_export_completions(typed, 200)) names.push_back(std::move(name));
+      std::sort(names.begin(), names.end());
+      names.erase(std::unique(names.begin(), names.end()), names.end());
+    }
+    for (const auto& name : names) {
       out.emplace_back(name);
     }
   } else if (cmd.kind == CommandKind::Symbols) {
     // A regex can itself start with "lib" or "name"; complete only keywords.
-    for (const auto* filter : {&cmd.library_regex, &cmd.name_regex}) {
+    for (const auto* filter : {&cmd.library_regex, &cmd.name_regex, &cmd.symbol_limit}) {
       if (*filter && (*filter)->span.end == input.size()) {
         return out;
       }
@@ -268,6 +293,9 @@ Replxx::completions_t complete(CppInterpreter& cpp, const std::string& input, in
     }
     if (cmd.undefined_symbols) {
       last_filter = std::max(last_filter, cmd.undefined_symbols->end);
+    }
+    if (cmd.symbol_limit) {
+      last_filter = std::max(last_filter, cmd.symbol_limit->span.end);
     }
     const auto remaining = input.find_first_not_of(" \t", last_filter);
     if (remaining != std::string::npos) {
@@ -292,6 +320,9 @@ Replxx::completions_t complete(CppInterpreter& cpp, const std::string& input, in
     if (!cmd.undefined_symbols && starts_with("undefined", typed)) {
       out.emplace_back("undefined");
     }
+    if (!cmd.symbol_limit && starts_with("max", typed)) {
+      out.emplace_back("max");
+    }
   }
   return out;
 }
@@ -312,12 +343,18 @@ Replxx::hints_t cpp_hints(CppInterpreter& cpp, const std::string& input, int& co
   if (lex_cpp(input).open_brackets.find('(') == std::string::npos) {
     return out;
   }
+  // C++ lines show signatures through the inline display, which gets them from
+  // the background worker. Nothing is left for this text hint, so do not run
+  // the analysis here, on the input thread, just to discard it.
+  if (inline_display_supported) {
+    return out;
+  }
   const auto result = cpp.signatures(input);
   if (inline_display_supported && !result.signature_items.empty()) {
     return out;
   }
   context_len = 0;
-  color = Replxx::Color::GRAY;
+  color = palette().hint;
   for (const auto& signature : result.signatures) {
     out.push_back("  " + signature + " [argument " + std::to_string(result.active_parameter + 1) +
                   "]");
@@ -335,7 +372,7 @@ Replxx::hints_t hint(CppInterpreter& cpp, const std::string& input, int& context
     return cpp_hints(cpp, cmd.code->value, context_len, color, false);
   }
   Replxx::hints_t out;
-  color = Replxx::Color::GRAY;
+  color = palette().hint;
 
   if (cmd.name_end == input.size()) { // matching command names
     const std::string token = input.substr(cmd.name_begin);
@@ -476,10 +513,12 @@ void prune_signature_cache(SignatureCache& cache, const std::string& text) {
   }
 }
 
+// `background`: take the answer from the worker thread and, when it is not
+// ready yet, return nothing and keep the cache untouched; otherwise analyse here.
 std::vector<CompletionItem> signatures_for_call(CppInterpreter& cpp, const std::string& text,
                                                 const EditorCall& call, std::size_t context,
                                                 const SelectedSignatures& selected,
-                                                SignatureCache& cache) {
+                                                SignatureCache& cache, bool background = false) {
   const std::string identity = selected_identity_for(call, selected);
   const std::string prefix = text.substr(0, context);
   const auto cached = cache.find(call.open);
@@ -487,8 +526,16 @@ std::vector<CompletionItem> signatures_for_call(CppInterpreter& cpp, const std::
       cached->second.prefix == prefix) {
     return cached->second.signatures;
   }
-  const auto completion = cpp.signatures(prefix);
-  CachedSignature entry{identity, prefix, completion.signature_items};
+  std::optional<CppInterpreter::Completions> completion;
+  if (background) {
+    completion = cpp.background_signatures(prefix);
+  } else {
+    completion = cpp.signatures(prefix);
+  }
+  if (!completion) {
+    return {};
+  }
+  CachedSignature entry{identity, prefix, completion->signature_items};
   cache[call.open] = std::move(entry);
   return cache[call.open].signatures;
 }
@@ -496,8 +543,9 @@ std::vector<CompletionItem> signatures_for_call(CppInterpreter& cpp, const std::
 std::optional<CompletionItem> signature_for_call(CppInterpreter& cpp, const std::string& text,
                                                  const EditorCall& call, std::size_t context,
                                                  const SelectedSignatures& selected,
-                                                 SignatureCache& cache) {
-  const auto signatures = signatures_for_call(cpp, text, call, context, selected, cache);
+                                                 SignatureCache& cache, bool background) {
+  const auto signatures =
+      signatures_for_call(cpp, text, call, context, selected, cache, background);
   CppInterpreter::Completions completion;
   completion.signature_items = signatures;
   const auto* signature = selected_signature(completion, selected_identity_for(call, selected));
@@ -765,6 +813,35 @@ std::vector<std::size_t> completed_call_open_offsets(const std::string& text) {
   return offsets;
 }
 
+// True when more terminal input is already waiting: the keys that arrived
+// together are a paste, whose own line breaks and indentation stay as they are.
+bool terminal_input_pending() {
+  pollfd input{STDIN_FILENO, POLLIN, 0};
+  return poll(&input, 1, 0) > 0 && (input.revents & POLLIN) != 0;
+}
+
+// Starts a new line in the buffer, indented for the brackets that are open.
+// Commands (and their fenced blocks), pasted text and text inside literals get
+// a bare newline.
+Replxx::ACTION_RESULT new_line_with_indent(Replxx& rx, const std::string& text, std::size_t cursor,
+                                           char32_t code) {
+  std::optional<NewlineEdit> edit;
+  if (!is_command_line(text) && !terminal_input_pending()) {
+    edit = newline_edit(text, cursor);
+  }
+  const auto result = rx.invoke(Replxx::ACTION::NEW_LINE, code);
+  if (edit) {
+    std::string updated = text;
+    updated.erase(cursor, edit->erase_after);
+    updated.insert(cursor, edit->text);
+    const std::size_t landing = cursor + edit->text.size() - edit->cursor_back;
+    rx.set_state(Replxx::State(
+        updated.c_str(),
+        static_cast<int>(utf8_length(std::string_view(updated).substr(0, landing)))));
+  }
+  return result;
+}
+
 // Enter: submit commands and complete C++; otherwise keep editing in the same
 // buffer, including blank lines. Ctrl+C cancels an incomplete block.
 Replxx::ACTION_RESULT on_enter(Replxx& rx, CppInterpreter& cpp,
@@ -888,13 +965,25 @@ Replxx::ACTION_RESULT on_enter(Replxx& rx, CppInterpreter& cpp,
   if (!wants_more_input(text) && !editor_wants_more_input(text, cursor)) {
     return rx.invoke(Replxx::ACTION::COMMIT_LINE, code);
   }
-  return rx.invoke(Replxx::ACTION::NEW_LINE, code);
+  return new_line_with_indent(rx, text, cursor, code);
 }
 
 Replxx::ACTION_RESULT on_delimiter(Replxx& rx, char32_t key) {
   const auto state = rx.get_state();
   const std::string text = state.text();
   const std::size_t cursor = utf8_byte_offset(text, state.cursor_position());
+  if (key == '}' && !is_command_line(text) && is_cpp_editor_payload(text, cursor)) {
+    // The `}` the editor inserted for this block sits below: typing it closes
+    // the block instead of adding a second one.
+    if (const auto skip = closing_brace_skip(text, cursor)) {
+      std::string updated = text;
+      updated.erase(skip->erase_begin, skip->erase_end - skip->erase_begin);
+      rx.set_state(Replxx::State(
+          updated.c_str(),
+          static_cast<int>(utf8_length(std::string_view(updated).substr(0, skip->cursor)))));
+      return Replxx::ACTION_RESULT::CONTINUE;
+    }
+  }
   const auto decision = delimiter_decision(text, cursor, key);
   switch (decision.action) {
   case DelimiterAction::InsertPair:
@@ -911,6 +1000,13 @@ Replxx::ACTION_RESULT on_delimiter(Replxx& rx, char32_t key) {
   }
   if (key == '\b' || key == 127) {
     return rx.invoke(Replxx::ACTION::DELETE_CHARACTER_LEFT_OF_CURSOR, key);
+  }
+  if (key == '}' && !is_command_line(text) && is_cpp_editor_payload(text, cursor) &&
+      !terminal_input_pending()) {
+    // A closing brace that starts a line lines up with its block.
+    for (std::size_t n = dedent_before_closing_brace(text, cursor); n > 0; --n) {
+      rx.invoke(Replxx::ACTION::DELETE_CHARACTER_LEFT_OF_CURSOR, 127);
+    }
   }
   return rx.invoke(Replxx::ACTION::INSERT_CHARACTER, key);
 }
@@ -1015,15 +1111,25 @@ void configure(Replxx& rx, CppInterpreter& cpp) {
       return displays;
     }
     sync_selected_signatures(selected_identity, selected_text, full_input);
+    // The first error of the line, shown after it. It is carried through edits,
+    // so it stays put while typing and is replaced by the next analysis.
+    if (!*committing) {
+      set_editor_cursor(utf8_byte_offset(full_input, state.cursor_position()));
+      if (const auto diagnostic = editor_diagnostic_for(full_input)) {
+        displays.push_back({static_cast<int>(utf8_length(full_input)),
+                            editor_diagnostic_text(*diagnostic)});
+      }
+    }
     if (*last_input != full_input) {
       *last_input = full_input;
       *last_edit = std::chrono::steady_clock::now();
+      cpp.cancel_background_editing();
       if (!*committing) {
         return displays;
       }
     }
     if (!*committing &&
-        std::chrono::steady_clock::now() - *last_edit < std::chrono::milliseconds(160)) {
+        std::chrono::steady_clock::now() - *last_edit < std::chrono::milliseconds(hint_delay_ms())) {
       return displays;
     }
     if (is_command_line(full_input)) {
@@ -1045,8 +1151,11 @@ void configure(Replxx& rx, CppInterpreter& cpp) {
     for (const auto& frame : frames) {
       const bool is_active = active && active->open == frame.open;
       const std::size_t request_cursor = is_active ? std::min(cursor, frame.close) : frame.close;
+      // The paint that commits a line is the last one; it keeps the annotations
+      // of what is submitted, so it waits for them instead of for the worker.
       const auto signature = signature_for_call(cpp, full_input, frame, request_cursor,
-                                                *selected_identity, *signature_cache);
+                                                *selected_identity, *signature_cache,
+                                                !*committing);
       if (!signature) {
         continue;
       }
@@ -1119,9 +1228,18 @@ void configure(Replxx& rx, CppInterpreter& cpp) {
     });
     return displays;
   });
-  rx.set_highlighter_callback([last_edit, last_input, selected_identity, overload_menu,
-                               stale_overload_menu,
+  // Theme and hint-delay changes made by %set reach replxx on the next repaint.
+  auto synced_theme = std::make_shared<unsigned>(~0u);
+  rx.set_ui_colors(ui_colors(palette()));
+  rx.set_highlighter_callback([&cpp, &rx, synced_theme, last_edit, last_input, selected_identity,
+                               overload_menu, stale_overload_menu,
                                selected_text](const std::string& input, Replxx::colors_t& colors) {
+    if (*synced_theme != theme_generation()) {
+      *synced_theme = theme_generation();
+      rx.set_ui_colors(ui_colors(palette()));
+    }
+    rx.set_hint_delay(hint_delay_ms());
+    set_lexer_standard(cpp.language_standard());
     sync_selected_signatures(selected_identity, selected_text, input);
     if (*overload_menu && (*overload_menu)->source != input) {
       overload_menu->reset();
@@ -1131,26 +1249,43 @@ void configure(Replxx& rx, CppInterpreter& cpp) {
       stale_overload_menu->pending = false;
       *last_input = input;
       *last_edit = std::chrono::steady_clock::now();
+      cpp.cancel_background_editing();
     }
     highlight_input(input, colors);
+    apply_editor_diagnostic_style(input, colors);
+    highlight_matching_brackets(input, static_cast<std::size_t>(rx.get_state().cursor_position()),
+                                colors);
   });
   rx.set_idle_highlighter_callback(
-      [&cpp, last_edit, last_input](const std::string& input, Replxx::colors_t& colors) {
+      [&cpp, &rx, last_edit, last_input](const std::string& input, Replxx::colors_t& colors) {
         const auto now = std::chrono::steady_clock::now();
         if (*last_input != input) {
           *last_input = input;
           *last_edit = now;
+          cpp.cancel_background_editing();
           return;
         }
-        if (now - *last_edit < std::chrono::milliseconds(160)) {
+        if (now - *last_edit < std::chrono::milliseconds(hint_delay_ms())) {
           return;
         }
         highlight_editor_input(cpp, input, colors);
+        highlight_matching_brackets(
+            input, static_cast<std::size_t>(rx.get_state().cursor_position()), colors);
       });
-  // Replxx invokes the idle highlighter and signature callback after input has
-  // been quiet for this interval. Both can use the interpreter synchronously.
-  rx.set_hint_delay(160);
+  // Replxx invokes the idle highlighter and the inline display after input has
+  // been quiet for this interval. They ask the interpreter's background worker
+  // for semantic tokens and signatures and show what is ready. When the worker
+  // finishes it emulates a key press that no keyboard produces; the handler
+  // repaints, which picks up the new results, and replxx then repeats its idle
+  // repaint as usual.
+  rx.set_hint_delay(hint_delay_ms());
   rx.set_max_hint_rows(4);
+  cpp.set_background_notify([&rx] { rx.emulate_key_press(kAnalysisReadyKey); });
+  rx.bind_key(kAnalysisReadyKey, [&rx](char32_t) {
+    const auto state = rx.get_state();
+    rx.set_state(Replxx::State(state.text(), state.cursor_position()));
+    return Replxx::ACTION_RESULT::CONTINUE;
+  });
 
   // Custom binding: Ctrl+L clears the screen and redraws the prompt.
   rx.bind_key(Replxx::KEY::control('L'),
@@ -1415,12 +1550,7 @@ void configure(Replxx& rx, CppInterpreter& cpp) {
 }
 
 bool execute(LibraryManager& libs, CppInterpreter& cpp, const std::string& line) {
-  const auto cmd = parse_command(line);
-  if (cmd.kind == CommandKind::Cpp) {
-    cpp.execute(line);
-    return true;
-  }
-  return execute_command(libs, cpp, cmd, std::cout).keep_running;
+  return run_input(libs, cpp, line).keep_running;
 }
 
 } // namespace example
