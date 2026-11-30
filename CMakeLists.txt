@@ -223,7 +223,7 @@ if(REPLXX_EXAMPLE_BUILD_TESTS)
   add_executable(cpp_interpreter_test tests/cpp_interpreter_test.cpp tests/assembly_test.cpp tests/template_callables_test.cpp
     tests/toolchain_test.cpp
     tests/editor_context_test.cpp tests/editor_pch_test.cpp tests/editor_input_test.cpp tests/editor_call_test.cpp
-    tests/expression_values_test.cpp tests/repl_options_session_test.cpp)
+    tests/expression_values_test.cpp tests/repl_options_session_test.cpp tests/external_editor_test.cpp)
   add_executable(iterative_development_test tests/iterative_development_test.cpp)
   add_executable(definition_generation_test tests/definition_generation_test.cpp)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -332,6 +332,10 @@ if(REPLXX_EXAMPLE_BUILD_TESTS)
     add_test(NAME editor_interaction_pty
              COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_interaction_pty.py
                      $<TARGET_FILE:cpp-repl>)
+    add_test(NAME external_editor_pty
+             COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/external_editor_pty.py
+                     $<TARGET_FILE:cpp-repl>)
+    set_tests_properties(external_editor_pty PROPERTIES TIMEOUT 90)
     add_test(NAME editor_pty
              COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_pty.py
                      $<TARGET_FILE:cpp-repl>)

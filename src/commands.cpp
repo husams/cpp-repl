@@ -532,6 +532,8 @@ const std::vector<CommandInfo>& command_table() {
        "added files)"},
       {"%source", CommandKind::Source, " <file.repl>",
        "run a REPL script in the current session"},
+      {"%edit", CommandKind::Edit, "",
+       "edit new C++ input in $EDITOR, then run it in the session"},
       {"%reload", CommandKind::Reload, " [path ...]",
        "reload added C++ files and user headers (no argument: reload all)"},
       {"%compile-opts", CommandKind::CompileOpts, " [file]",
@@ -778,6 +780,7 @@ ParsedCommand parse_command(std::string_view text, bool allow_shell) {
     case CommandKind::CommitDefines:
     case CommandKind::CancelDefines:
     case CommandKind::Paths:
+    case CommandKind::Edit:
     case CommandKind::Clear:
     case CommandKind::Help:
     case CommandKind::Quit:
@@ -885,6 +888,7 @@ bool dispatch(const ParsedCommand& cmd, LibraryManager& libs, std::ostream& out,
         out << (r.ok ? "" : "error: ") << r.message << '\n';
       }
       break;
+    case CommandKind::Edit:
     case CommandKind::Add:      // %add and %class are run by the REPL, which
     case CommandKind::Source:
     case CommandKind::Reload:

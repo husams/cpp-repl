@@ -19,7 +19,7 @@ namespace example {
 // clang-format off
 //   command   := lib | libs | libinfo | paths | add-path | add | reload | class | methods | fields | info
 //              | type | asm | shell | symbols | demangle | define | hook | hooks | restore | compile-opts
-//              | add-compile-opt | set-compile-opts | use-compile-opts | set | clear | help | quit
+//              | add-compile-opt | set-compile-opts | use-compile-opts | edit | set | clear | help | quit
 //   set       := "%set" option "=" ("true" | "false")
 //   option    := "print_values" | "keep_hints"
 //   query     := "$" option
@@ -30,6 +30,7 @@ namespace example {
 //   add-path  := "%add-path" path { ":" path }   blanks around ':' allowed
 //   add       := "%add" { path }                 zero or more source files
 //   source    := "%source" path
+//   edit      := "%edit"                        edit new C++ input with $EDITOR
 //   reload    := "%reload" { path }              no argument: reload all
 //   compile-opts := "%compile-opts" [ file ]
 //   add-compile-opt := "%add-compile-opt" [ file ] flag { flag-or-value }
@@ -72,6 +73,7 @@ enum class CommandKind {
   Paths,
   AddPath,
   Add,
+  Edit,
   Source,
   Reload,
   CompileOpts,
