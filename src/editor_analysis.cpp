@@ -144,6 +144,20 @@ CompletionItem describe(const clang::NamedDecl* decl) {
 }
 
 std::optional<CompletionItem> command_name(const clang::NamedDecl* decl, CompletionMode mode) {
+  // Preserve the pre-semantic-completion user-header policy. Clang classifies
+  // headers using the active toolchain and include search configuration.
+  const auto& sources = decl->getASTContext().getSourceManager();
+  const auto location = decl->getLocation();
+  if (location.isInvalid() || sources.isInSystemHeader(location)) {
+    return std::nullopt;
+  }
+  if (mode == CompletionMode::RecordName) {
+    const auto expansion = sources.getExpansionLoc(location);
+    if (expansion.isInvalid() || sources.isInSystemHeader(expansion)) return std::nullopt;
+    auto file = sources.getFilename(expansion);
+    if (file.empty()) file = sources.getBufferName(expansion);
+    if (file.empty() || file.starts_with("<")) return std::nullopt;
+  }
   const bool scope = llvm::isa<clang::NamespaceDecl, clang::NamespaceAliasDecl>(decl);
   const auto* alias = llvm::dyn_cast<clang::TypedefNameDecl>(decl);
   const bool record = llvm::isa<clang::CXXRecordDecl, clang::ClassTemplateDecl>(decl) ||

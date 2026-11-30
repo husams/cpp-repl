@@ -113,6 +113,63 @@ struct IncludeTree {
   ~IncludeTree() { std::filesystem::remove_all(root); }
 };
 
+TEST(EditorContextTest, CommandNamesPreserveUserHeaderSelection) {
+  IncludeTree tree;
+  std::ofstream(tree.system / "completion_policy.hpp")
+      << "#pragma once\n"
+         "struct completion_policy_SystemRecord {};\n"
+         "extern int completion_policy_SystemValue;\n"
+         "namespace completion_policy_scope { struct Record {}; extern int value; }\n";
+  std::ofstream(tree.quoted / "completion_policy_user.hpp")
+      << "#pragma once\n"
+         "struct completion_policy_UserRecord {};\n"
+         "extern int completion_policy_UserValue;\n"
+         "namespace completion_policy_user { struct Record {}; }\n";
+  std::string error;
+  auto cpp = CppInterpreter::create({"-I" + tree.quoted.string(), "-isystem", tree.system.string()},
+                                    error);
+  ASSERT_NE(cpp, nullptr) << error;
+  ASSERT_TRUE(cpp->execute("#include <completion_policy.hpp>"));
+  ASSERT_TRUE(cpp->execute("#include \"completion_policy_user.hpp\""));
+  ASSERT_TRUE(cpp->execute("#include <vector>"));
+
+  for (bool records_only : {false, true}) {
+    const auto legacy = records_only ? cpp->class_names() : cpp->symbol_names();
+    const auto names = cpp->complete_symbol_name("completion_policy_", records_only).names;
+    for (const auto* name : {"completion_policy_UserRecord", "completion_policy_SystemRecord",
+                             "completion_policy_SystemValue", "completion_policy_UserValue"}) {
+      EXPECT_EQ(has(names, name), has(legacy, name)) << name;
+    }
+    EXPECT_TRUE(has(names, "completion_policy_UserRecord"));
+    EXPECT_FALSE(has(names, "completion_policy_SystemRecord"));
+    EXPECT_FALSE(has(names, "completion_policy_SystemValue"));
+    EXPECT_FALSE(has(names, "completion_policy_scope::"));
+    EXPECT_TRUE(has(names, "completion_policy_user::"));
+
+    const auto empty = cpp->complete_symbol_name("", records_only).names;
+    EXPECT_FALSE(has(empty, "completion_policy_SystemRecord"));
+    EXPECT_FALSE(has(empty, "completion_policy_SystemValue"));
+    EXPECT_TRUE(has(empty, "completion_policy_UserRecord"));
+    EXPECT_FALSE(has(cpp->complete_symbol_name("::completion_policy_SystemRec", records_only).names,
+                     "::completion_policy_SystemRecord"));
+    EXPECT_FALSE(has(cpp->complete_symbol_name("completion_policy_scope::Rec", records_only).names,
+                     "completion_policy_scope::Record"));
+    EXPECT_TRUE(has(cpp->complete_symbol_name("completion_policy_user::Rec", records_only).names,
+                    "completion_policy_user::Record"));
+    EXPECT_FALSE(has(cpp->complete_symbol_name("std::vec", records_only).names, "std::vector"));
+  }
+  EXPECT_FALSE(has(cpp->complete_symbol_name("::completion_policy_SystemVal").names,
+                   "::completion_policy_SystemValue"));
+  EXPECT_FALSE(has(cpp->complete_symbol_name("completion_policy_scope::val").names,
+                   "completion_policy_scope::value"));
+
+  // Ordinary C++ expression completion is deliberately unaffected.
+  EXPECT_TRUE(has(cpp->complete("completion_policy_SystemRec").names,
+                  "completion_policy_SystemRecord"));
+  EXPECT_TRUE(has(cpp->complete("completion_policy_SystemVal").names,
+                  "completion_policy_SystemValue"));
+}
+
 TEST(EditorContextTest, IncludePathCompletionReportsReplacementPrefix) {
   IncludeTree tree;
   std::string error;
