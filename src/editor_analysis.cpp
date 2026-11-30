@@ -143,17 +143,22 @@ CompletionItem describe(const clang::NamedDecl* decl) {
   return item;
 }
 
-std::optional<CompletionItem> command_name(const clang::NamedDecl* decl, CompletionMode mode,
-                                           bool qualified) {
-  const bool scope = llvm::isa<clang::NamespaceDecl, clang::NamespaceAliasDecl>(decl);
-  // Keep namespace navigation discoverable (e.g. std::), but don't list
-  // system-header symbols in unqualified command operands. A scope operator
-  // explicitly opts into those declarations, including the global scope.
+std::optional<CompletionItem> command_name(const clang::NamedDecl* decl, CompletionMode mode) {
+  // Preserve the pre-semantic-completion user-header policy. Clang classifies
+  // headers using the active toolchain and include search configuration.
   const auto& sources = decl->getASTContext().getSourceManager();
-  const auto location = sources.getExpansionLoc(decl->getLocation());
-  if (!qualified && !scope && location.isValid() && sources.isInSystemHeader(location)) {
+  const auto location = decl->getLocation();
+  if (location.isInvalid() || sources.isInSystemHeader(location)) {
     return std::nullopt;
   }
+  if (mode == CompletionMode::RecordName) {
+    const auto expansion = sources.getExpansionLoc(location);
+    if (expansion.isInvalid() || sources.isInSystemHeader(expansion)) return std::nullopt;
+    auto file = sources.getFilename(expansion);
+    if (file.empty()) file = sources.getBufferName(expansion);
+    if (file.empty() || file.starts_with("<")) return std::nullopt;
+  }
+  const bool scope = llvm::isa<clang::NamespaceDecl, clang::NamespaceAliasDecl>(decl);
   const auto* alias = llvm::dyn_cast<clang::TypedefNameDecl>(decl);
   const bool record = llvm::isa<clang::CXXRecordDecl, clang::ClassTemplateDecl>(decl) ||
                       (alias && alias->getUnderlyingType()->isRecordType());
@@ -475,7 +480,7 @@ public:
         }
         supplied_declarations.insert(decl);
         if (mode_ != CompletionMode::Code) {
-          if (auto name = command_name(decl, mode_, before.ends_with("::"))) {
+          if (auto name = command_name(decl, mode_)) {
             result_.items.push_back(std::move(*name));
           }
           continue;
@@ -670,7 +675,7 @@ public:
           item = describe(decl);
           item.insert_call = insert_call;
         } else {
-          auto command = command_name(decl, mode_, before.ends_with("::"));
+          auto command = command_name(decl, mode_);
           if (!command) continue;
           item = std::move(*command);
         }

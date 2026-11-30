@@ -1020,13 +1020,10 @@ session's global scope and accesses members using ordinary C++ access rules.
   members, for example `%info project::Wid<Tab>`. Command operands insert
   qualified declaration names without call parentheses. Record operands
   include record aliases, and inspection operands can complete private members.
-  Unqualified command operands omit declarations from system headers (including
-  paths configured with `-isystem`), but still offer namespaces such as `std::`
-  for navigation. An explicit scope operator opts into system-header declarations:
-  for example, `%class std::vec<Tab>` offers `std::vector`, and
-  `%info ::max_align<Tab>` can offer the global system type if it is loaded.
-  This filter applies only to command operands; ordinary C++ completion retains
-  system-header declarations.
+  Command operands preserve the original user-header selection policy: declarations
+  in system headers, as classified by Clang for the active toolchain (including
+  paths configured with `-isystem`), are excluded even for explicitly qualified
+  names. Ordinary C++ completion is unaffected.
   Candidate names are filtered before formatting signatures or documentation.
   Unqualified completion's fallback uses a cached prefix index of Clang
   identifiers, then checks matching names through Clang's scope lookup; it does
