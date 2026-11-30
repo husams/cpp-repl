@@ -566,6 +566,7 @@ bool CppInterpreter::run_raw(const std::string& code, clang::Value& value,
     // Failed inputs can still change preprocessor state without changing the TU.
     semantic_context_ = nullptr;
     completion_context_ = nullptr;
+    editor_identifiers_context_ = nullptr;
   });
   std::string source_error;
   if (!source_reload_->begin(source_input_, reloading_source_, source_error)) {
@@ -850,6 +851,7 @@ bool CppInterpreter::stage_definition_input(const std::string& code) {
   prepared_definitions_->inputs.push_back(&*parsed);
   semantic_context_ = nullptr;
   completion_context_ = nullptr;
+  editor_identifiers_context_ = nullptr;
   return true;
 }
 
@@ -1068,6 +1070,7 @@ bool CppInterpreter::commit_defines(std::string& error) {
   editor_pch_->observe_input({}, args_, false, interp_->getCompilerInstance());
   semantic_context_ = nullptr;
   completion_context_ = nullptr;
+  editor_identifiers_context_ = nullptr;
   std::vector<std::pair<std::string, std::uintptr_t>> addresses;
   for (const auto& name : exports) {
     auto address = lookup_symbol(jit_, name);
@@ -1115,6 +1118,7 @@ bool CppInterpreter::cancel_defines(std::string& error) {
   source_reload_->finish(false);
   semantic_context_ = nullptr;
   completion_context_ = nullptr;
+  editor_identifiers_context_ = nullptr;
   return error.empty();
 }
 
@@ -1234,18 +1238,36 @@ std::string CppInterpreter::editor_pch_status() const {
 
 EditorAnalysis CppInterpreter::analyze_editor_input(const std::string& code,
                                                     bool completion,
-                                                    bool signatures_only) {
+                                                    bool signatures_only,
+                                                    CompletionMode mode) {
   if (code.empty() || code.size() > 65536) return {};
   auto compiler = make_compiler(args_, false);
   if (!compiler) {
     llvm::consumeError(compiler.takeError());
     return {};
   }
+  if (completion && !signatures_only) {
+    auto& context = interp_->getASTContext();
+    // Rebuild once per session change, not per edited prefix. Editor lookup
+    // itself can intern names in the parent, so table size is not a revision.
+    if (editor_identifiers_context_ != context.getTranslationUnitDecl()) {
+      editor_identifiers_.clear();
+      editor_identifiers_.reserve(context.Idents.size());
+      for (const auto& entry : context.Idents) {
+        if (!entry.getKey().starts_with("__")) {
+          editor_identifiers_.push_back(entry.getKey().str());
+        }
+      }
+      std::sort(editor_identifiers_.begin(), editor_identifiers_.end());
+      editor_identifiers_context_ = context.getTranslationUnitDecl();
+    }
+  }
   const bool cached = editor_pch_->prepare(**compiler, args_);
   auto result = analyze_editor(std::move(*compiler), *interp_->getCompilerInstance(), code,
                                completion, signatures_only, editor_pch_->headers(),
                                cached ? &editor_pch_->macro_snapshot() : nullptr,
-                               cached ? &editor_pch_->decl_snapshot() : nullptr);
+                               cached ? &editor_pch_->decl_snapshot() : nullptr, mode,
+                               editor_identifiers_);
   if (!cached || result.pch_loaded) return result;
 
   // Cache rejection must never take away editor functionality. Retry with a
@@ -1258,7 +1280,8 @@ EditorAnalysis CppInterpreter::analyze_editor_input(const std::string& code,
     return {};
   }
   return analyze_editor(std::move(*compiler), *interp_->getCompilerInstance(), code,
-                         completion, signatures_only);
+                         completion, signatures_only, {}, nullptr, nullptr, mode,
+                         editor_identifiers_);
 }
 
 std::vector<SemanticToken> CppInterpreter::semantic_tokens(const std::string& code) {
@@ -1278,20 +1301,48 @@ CppInterpreter::Completions CppInterpreter::complete(const std::string& code) {
   return complete_editor(code, false);
 }
 
+CppInterpreter::Completions CppInterpreter::complete_symbol_name(const std::string& name,
+                                                               bool records_only) {
+  // A nonempty buffer is needed to put Clang's completion point at top level.
+  auto result = complete_editor(name.empty() ? " " : name, false,
+                                records_only ? CompletionMode::RecordName : CompletionMode::SymbolName);
+  result.prefix = name;
+  result.names.clear();
+  // Command operands use qualified declaration names. Keep prefix completion
+  // consistent with those operands rather than inserting an unrelated spelling
+  // found through a using directive or namespace alias.
+  if (name.compare(0, 2, "::") == 0) {
+    for (auto& item : result.items) {
+      item.text = "::" + item.text;
+      item.label = item.text;
+    }
+  }
+  result.items.erase(
+      std::remove_if(result.items.begin(), result.items.end(), [&](const auto& item) {
+        return item.text.compare(0, name.size(), name) != 0;
+      }), result.items.end());
+  for (const auto& item : result.items) result.names.push_back(item.text);
+  std::sort(result.names.begin(), result.names.end());
+  result.names.erase(std::unique(result.names.begin(), result.names.end()), result.names.end());
+  return result;
+}
+
 CppInterpreter::Completions CppInterpreter::signatures(const std::string& code) {
   return complete_editor(code, true);
 }
 
 CppInterpreter::Completions CppInterpreter::complete_editor(const std::string& code,
-                                                          bool signatures_only) {
+                                                          bool signatures_only,
+                                                          CompletionMode mode) {
   const auto* context = interp_->getASTContext().getTranslationUnitDecl();
   if (completion_context_ == context && completion_code_ == code && completion_args_ == args_ &&
+      completion_mode_ == mode &&
       (!completion_signatures_only_ || signatures_only)) {
     return completion_cache_;
   }
   Completions out;
   out.prefix = std::string(trailing_identifier(code));
-  auto analysis = analyze_editor_input(code, true, signatures_only);
+  auto analysis = analyze_editor_input(code, true, signatures_only, mode);
   if (analysis.completion_prefix) {
     out.prefix = std::move(*analysis.completion_prefix);
   }
@@ -1308,6 +1359,7 @@ CppInterpreter::Completions CppInterpreter::complete_editor(const std::string& c
   completion_code_ = code;
   completion_args_ = args_;
   completion_signatures_only_ = signatures_only;
+  completion_mode_ = mode;
   completion_cache_ = out;
   return out;
 }

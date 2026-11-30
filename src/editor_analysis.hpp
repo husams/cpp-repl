@@ -15,6 +15,8 @@ class CompilerInstance;
 
 namespace example {
 
+enum class CompletionMode { Code, SymbolName, RecordName };
+
 enum class SemanticKind {
   Variable,
   Parameter,
@@ -74,7 +76,9 @@ EditorAnalysis analyze_editor(std::unique_ptr<clang::CompilerInstance> compiler,
                               bool completion, bool signatures_only = false,
                               const std::set<std::string>& pch_headers = {},
                               const EditorPchCache::MacroSnapshot* macro_snapshot = nullptr,
-                              const EditorPchCache::DeclSnapshot* decl_snapshot = nullptr);
+                              const EditorPchCache::DeclSnapshot* decl_snapshot = nullptr,
+                              CompletionMode mode = CompletionMode::Code,
+                              const std::vector<std::string>& identifier_names = {});
 const char* semantic_kind_name(SemanticKind kind);
 
 } // namespace example

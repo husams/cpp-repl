@@ -68,6 +68,18 @@ with tempfile.TemporaryDirectory() as cwd:
         os.write(fd, b"\x03")
         read_until(fd, prompt)
 
+        os.write(fd, b"%info editor_large::symbol_2999")
+        read_until(fd, b"%info editor_large::symbol_2999")
+        started = time.monotonic()
+        os.write(fd, b"\t\t")
+        read_until(fd, b"symbol_29999", timeout=20)
+        command_completion = time.monotonic() - started
+        print(f"30,000-symbol header: command completion {command_completion * 1000:.1f}ms",
+              flush=True)
+        assert command_completion < 2.0, f"command completion stalled for {command_completion:.2f}s"
+        os.write(fd, b"\x03")
+        read_until(fd, prompt)
+
         os.write(fd, b"editor_large::su\t")
         read_until(fd, b"lhs: ")
         # Typing after an idle pause used to queue behind synchronous analysis.

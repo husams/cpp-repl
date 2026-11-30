@@ -210,11 +210,10 @@ Replxx::completions_t complete(CppInterpreter& cpp, const std::string& input, in
     const auto args = input.substr(cmd.arg_begin);
     const auto first_blank = args.find_first_of(" \t");
     if (first_blank == std::string::npos) {
-      context_len = static_cast<int>(utf8_length(args));
-      for (const auto& name : cpp.class_names()) {
-        if (starts_with(name, args)) {
-          out.emplace_back(name);
-        }
+      const auto result = cpp.complete_symbol_name(args, true);
+      context_len = static_cast<int>(utf8_length(result.prefix));
+      for (const auto& name : result.names) {
+        out.emplace_back(name);
       }
     } else {
       const auto begin = input.find_last_of(" \t") + 1;
@@ -247,12 +246,10 @@ Replxx::completions_t complete(CppInterpreter& cpp, const std::string& input, in
   } else if (cmd.kind == CommandKind::Class || cmd.kind == CommandKind::Info ||
              cmd.kind == CommandKind::Type || cmd.kind == CommandKind::Asm || cmd.kind == CommandKind::DefineVariable) {
     const std::string typed = input.substr(cmd.arg_begin);
-    context_len = static_cast<int>(utf8_length(typed));
-    for (const std::string& name :
-         cmd.kind == CommandKind::Class ? cpp.class_names() : cpp.symbol_names()) {
-      if (starts_with(name, typed)) {
-        out.emplace_back(name);
-      }
+    const auto result = cpp.complete_symbol_name(typed, cmd.kind == CommandKind::Class);
+    context_len = static_cast<int>(utf8_length(result.prefix));
+    for (const auto& name : result.names) {
+      out.emplace_back(name);
     }
   } else if (cmd.kind == CommandKind::Symbols) {
     // A regex can itself start with "lib" or "name"; complete only keywords.

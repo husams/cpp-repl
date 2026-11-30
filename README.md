@@ -1014,6 +1014,19 @@ session's global scope and accesses members using ordinary C++ access rules.
   `%add-path `, `%add ` and `%reload `, and class names after `%class `,
   `%methods ` and `%fields `. The member commands also complete their option
   keywords, access values and parent traversal booleans.
+  Symbol operands of `%info`, `%type` and `%define`, and the record
+  operands above, use Clang semantic completion instead of walking the full
+  session symbol list. Complete a namespace (offered with `::`), then its
+  members, for example `%info project::Wid<Tab>`. Command operands insert
+  qualified declaration names without call parentheses. Record operands
+  include record aliases, and inspection operands can complete private members.
+  Candidate names are filtered before formatting signatures or documentation.
+  Unqualified completion's fallback uses a cached prefix index of Clang
+  identifiers, then checks matching names through Clang's scope lookup; it does
+  not enumerate all session symbols on each Tab.
+  This uses the existing session AST and header PCH cache; no clangd process or
+  separate project index is needed. Symbols in files not loaded into the session
+  are not offered.
   The pinned replxx dependency carries local completion and display extensions;
   `cmake/replxx-display.patch` preserves its existing insertion and pagination
   behavior. `scripts/editor-grounding.ctk` traces the AST analysis and rendering

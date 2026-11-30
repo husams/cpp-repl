@@ -31,7 +31,6 @@
 #include "clang/Sema/Sema.h"
 #include "clang/Serialization/ASTReader.h"
 #include "cpp_lexer.hpp"
-#include "cpp_symbols.hpp"
 #include "definition_shadowing.hpp"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/Config/llvm-config.h"
@@ -141,6 +140,25 @@ CompletionItem describe(const clang::NamedDecl* decl) {
       item.kind == SemanticKind::Method) {
     item.identity = qualified_name + item.label.substr(item.text.size()) + " -> " + item.detail;
   }
+  return item;
+}
+
+std::optional<CompletionItem> command_name(const clang::NamedDecl* decl, CompletionMode mode) {
+  const bool scope = llvm::isa<clang::NamespaceDecl, clang::NamespaceAliasDecl>(decl);
+  const auto* alias = llvm::dyn_cast<clang::TypedefNameDecl>(decl);
+  const bool record = llvm::isa<clang::CXXRecordDecl, clang::ClassTemplateDecl>(decl) ||
+                      (alias && alias->getUnderlyingType()->isRecordType());
+  if (mode == CompletionMode::RecordName && !scope && !record) return std::nullopt;
+  CompletionItem item;
+  // Inspection commands accept qualified declaration names, not arbitrary C++
+  // lookup expressions. Resolve namespace aliases and using directives here.
+  if (const auto* space = llvm::dyn_cast<clang::NamespaceAliasDecl>(decl)) {
+    decl = space->getNamespace();
+  }
+  item.text = unversioned_name(decl->getQualifiedNameAsString()) + (scope ? "::" : "");
+  item.label = item.text;
+  item.kind = kind_of(decl);
+  item.insert_call = false;
   return item;
 }
 
@@ -355,10 +373,13 @@ class CompletionConsumer : public clang::CodeCompleteConsumer {
   clang::CompilerInstance& session_;
   const std::string& code_;
   bool signatures_only_;
+  CompletionMode mode_;
+  const std::vector<std::string>& identifier_names_;
 
 public:
   CompletionConsumer(EditorAnalysis& result, clang::CompilerInstance& session,
-                     const std::string& code, bool signatures_only)
+                     const std::string& code, bool signatures_only, CompletionMode mode,
+                     const std::vector<std::string>& identifier_names)
       : CodeCompleteConsumer([signatures_only] {
         clang::CodeCompleteOptions options;
         options.IncludeGlobals = true;
@@ -374,7 +395,9 @@ public:
       , result_(result)
       , session_(session)
       , code_(code)
-      , signatures_only_(signatures_only) {}
+      , signatures_only_(signatures_only)
+      , mode_(mode)
+      , identifier_names_(identifier_names) {}
 
   clang::CodeCompletionAllocator& getAllocator() override { return allocator_; }
 
@@ -415,10 +438,16 @@ public:
     }
     const auto before = llvm::StringRef(code_).drop_back(prefix.size()).rtrim();
     const bool insert_call = should_insert_call(context, before);
+    std::set<const clang::NamedDecl*> supplied_declarations;
     for (unsigned i = 0; i < count; ++i) {
       auto& candidate = results[i];
       if (candidate.Hidden || candidate.Availability == CXAvailability_NotAvailable ||
-          candidate.Availability == CXAvailability_NotAccessible) {
+          (mode_ == CompletionMode::Code &&
+           candidate.Availability == CXAvailability_NotAccessible)) {
+        continue;
+      }
+      if (mode_ != CompletionMode::Code &&
+          candidate.Kind != clang::CodeCompletionResult::RK_Declaration) {
         continue;
       }
       if (preprocessor_context && candidate.Kind == clang::CodeCompletionResult::RK_Declaration) {
@@ -428,6 +457,18 @@ public:
       if (candidate.Kind == clang::CodeCompletionResult::RK_Declaration) {
         const auto* decl = candidate.Declaration;
         if (!decl || !decl->getIdentifier() || decl->isInvalidDecl()) {
+          continue;
+        }
+        // Reject unrelated declarations before printing types, parameters and
+        // documentation. Large scopes can supply tens of thousands of results.
+        if (!decl->getName().starts_with(prefix) || decl->getName().starts_with("__")) {
+          continue;
+        }
+        supplied_declarations.insert(decl);
+        if (mode_ != CompletionMode::Code) {
+          if (auto name = command_name(decl, mode_)) {
+            result_.items.push_back(std::move(*name));
+          }
           continue;
         }
         item = describe(decl);
@@ -507,7 +548,7 @@ public:
          kind == clang::CodeCompletionContext::CCC_Type ||
          kind == clang::CodeCompletionContext::CCC_Recovery ||
          kind == clang::CodeCompletionContext::CCC_TopLevelOrExpression);
-    if (macro_context || ordinary_macro_context) {
+    if (mode_ == CompletionMode::Code && (macro_context || ordinary_macro_context)) {
       auto& preprocessor = sema.getPreprocessor();
       // Gather names before resolving any external/PCH identifiers: resolving
       // one can update the preprocessor's macro table and invalidate iterators.
@@ -583,14 +624,15 @@ public:
     if (signatures_only_) {
       return;
     }
-    for (const auto& qualified : user_symbol_names(session_.getASTContext())) {
-      const auto separator = qualified.rfind("::");
-      const auto name = qualified.substr(separator == std::string::npos ? 0 : separator + 2);
+    // Prefix-search cached Clang identifiers, then ask Sema about just those
+    // names. Enumerating every symbol here made unqualified completion scale
+    // with the entire AST even for a selective prefix.
+    for (auto it = std::lower_bound(identifier_names_.begin(), identifier_names_.end(),
+                                    prefix.str());
+         it != identifier_names_.end() && llvm::StringRef(*it).starts_with(prefix); ++it) {
+      const auto& name = *it;
       // Sema decides whether namespace members are visible here, including
       // implicit anonymous-namespace and explicit using directives.
-      if (name.rfind("__", 0) == 0 || !llvm::StringRef(name).starts_with(prefix)) {
-        continue;
-      }
       auto* id = &sema.getASTContext().Idents.get(name);
       clang::LookupResult lookup(sema, clang::DeclarationName(id), clang::SourceLocation(),
                                  clang::Sema::LookupOrdinaryName);
@@ -602,6 +644,9 @@ public:
         if (!decl->getIdentifier() || decl->isInvalidDecl()) {
           continue;
         }
+        if (!supplied_declarations.insert(decl).second) {
+          continue;
+        }
         if (decl->getAvailability() == clang::AR_Unavailable ||
             decl->getAvailability() == clang::AR_NotYetIntroduced) {
           continue;
@@ -611,16 +656,17 @@ public:
             continue;
           }
         }
-        auto item = describe(decl);
-        item.insert_call = insert_call;
-        const auto duplicate =
-            std::find_if(result_.items.begin(), result_.items.end(), [&](const auto& existing) {
-              return std::tie(existing.text, existing.label, existing.detail) ==
-                     std::tie(item.text, item.label, item.detail);
-            });
-        if (duplicate == result_.items.end()) {
-          result_.items.push_back(std::move(item));
+        CompletionItem item;
+        if (mode_ == CompletionMode::Code) {
+          item = describe(decl);
+          item.insert_call = insert_call;
+        } else {
+          auto command = command_name(decl, mode_);
+          if (!command) continue;
+          item = std::move(*command);
         }
+        // Final result normalization deduplicates equivalent redeclarations.
+        result_.items.push_back(std::move(item));
       }
     }
   }
@@ -1826,7 +1872,9 @@ EditorAnalysis analyze_editor(std::unique_ptr<clang::CompilerInstance> compiler,
                               bool completion, bool signatures_only,
                               const std::set<std::string>& pch_headers,
                               const EditorPchCache::MacroSnapshot* macro_snapshot,
-                              const EditorPchCache::DeclSnapshot* decl_snapshot) {
+                              const EditorPchCache::DeclSnapshot* decl_snapshot,
+                              CompletionMode mode,
+                              const std::vector<std::string>& identifier_names) {
   EditorAnalysis result;
   if (code.empty() || code.size() > 65536) {
     return result;
@@ -1847,7 +1895,8 @@ EditorAnalysis analyze_editor(std::unique_ptr<clang::CompilerInstance> compiler,
         code.size() - (last_newline == std::string::npos ? 0 : last_newline + 1) + 1;
     compiler->getFrontendOpts().CodeCompletionAt = {filename, line, column};
     compiler->setCodeCompletionConsumer(
-        std::make_unique<CompletionConsumer>(result, session, code, signatures_only).release());
+        std::make_unique<CompletionConsumer>(result, session, code, signatures_only, mode,
+                                             identifier_names).release());
   }
   auto action =
       std::make_unique<EditorAction>(session, result, code.size(), !completion,
