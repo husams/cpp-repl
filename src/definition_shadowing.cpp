@@ -71,6 +71,31 @@ bool has_nontrivial_temporary_cleanup(const clang::Stmt& statement) {
   return false;
 }
 
+// std::ios_base or a class derived from it: every standard stream.
+bool is_io_stream(const clang::CXXRecordDecl* record) {
+  if (!record || !record->hasDefinition()) {
+    return false;
+  }
+  record = record->getDefinition();
+  if (record->isInStdNamespace() && record->getIdentifier() && record->getName() == "ios_base") {
+    return true;
+  }
+  for (const clang::CXXBaseSpecifier& base : record->bases()) {
+    if (is_io_stream(base.getType()->getAsCXXRecordDecl())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// `std::cout << x;` and `std::cin >> x;` yield the stream itself. That is a
+// way to chain the next operator, not a result: printing it buries the
+// program's own output under a dump of the stream's internals.
+bool yields_io_stream(const clang::Expr& expression) {
+  const clang::QualType type = expression.getType();
+  return !type.isNull() && is_io_stream(type->getAsCXXRecordDecl());
+}
+
 bool safe_to_capture_expression(const clang::Expr& expression) {
   if (expression.containsErrors() || expression.isTypeDependent() ||
       expression.isValueDependent()) {
@@ -402,7 +427,8 @@ public:
         // capture; a ';' expression is captured only when the option asks.
         if (expression &&
             (statement->isSemiMissing() ||
-             (capture_semicolon_expressions_ && safe_to_capture_expression(*expression))) &&
+             (capture_semicolon_expressions_ && safe_to_capture_expression(*expression) &&
+              !yields_io_stream(*expression))) &&
             compiler_.getSourceManager()
                 .getBufferName(
                     compiler_.getSourceManager().getExpansionLoc(statement->getBeginLoc()))

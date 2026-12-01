@@ -33,6 +33,7 @@ struct Point {  // size 8, align 4
 ```
 
 Value expressions print by default, including expressions ending in `;`.
+A `;` expression that yields a stream, such as `std::cout << x;`, prints only its own output.
 `%set print_values = false` disables automatic result output. Clang's diagnostics go to
 stderr, and the session stays usable after an error. Two guards cover clang 22
 problems:
@@ -1378,6 +1379,10 @@ Semicolon expressions requiring temporary-object cleanup execute with ordinary
 C++ lifetimes and may omit automatic value output: Clang's value-capture rewrite
 can lose those cleanups. This includes class results with nontrivial destructors.
 When one input contains several expressions, Clang's last captured value is shown.
+A semicolon expression whose result is a standard stream (`std::cout << x;`,
+`std::cin >> x;`, `out << x;`) has no automatic output either: the stream is
+returned only so the next operator can chain. Leave the `;` off to print the
+stream object itself.
 Options apply immediately within the session. Put `%set` commands in startup
 `.repl` files to reuse your preferences in later sessions; `$option` is a standalone
 query, rather than substitution inside C++ source.
