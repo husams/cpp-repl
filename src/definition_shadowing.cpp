@@ -24,6 +24,7 @@
 namespace example {
 namespace {
 constexpr llvm::StringLiteral version_prefix = "__cpp_repl_version_";
+constexpr llvm::StringLiteral statement_prefix = "__cpp_repl_statement_";
 class ShadowConsumer;
 std::mutex consumers_mutex;
 std::map<const clang::CompilerInstance *, ShadowConsumer *> consumers;
@@ -127,9 +128,91 @@ bool safe_to_capture_expression(const clang::Expr& expression) {
   return true;
 }
 
+// To name an entity, Clang's Itanium mangler walks its declaration contexts
+// and treats every one below the translation unit as a named declaration. A
+// top-level statement is a context (TopLevelStmtDecl) without a name, so
+// naming anything through a closure type declared in one reads that node as a
+// TagDecl, past its end: `apply(5, [](int x) { return x * 2; })` crashes the
+// compiler or not depending on what the parser allocated next. LLVM 21 and 22
+// have this defect; llvm-project 5835ef200a1f fixes it in the mangler by
+// naming a statement as an internal function, which is what is done here.
+//
+// The closure types of a statement are therefore given a function the mangler
+// can name as their semantic context, and stay lexically in the statement.
+// The function is only a name: it is declared nowhere and never emitted. A
+// function keeps the closure a local type for Sema, as it was; with the
+// translation unit as its context, Clang would attach "unnamed type used in
+// template argument" notes to unrelated warnings.
+struct StatementHome {
+  clang::TopLevelStmtDecl *statement = nullptr;
+  clang::FunctionDecl *function = nullptr;
+  unsigned generation = 0;
+
+  // One function per statement, so that a closure has the same name in every
+  // delivery of the statement.
+  clang::FunctionDecl *of(clang::TopLevelStmtDecl &owner) {
+    if (statement != &owner) {
+      statement = &owner;
+      function = nullptr;
+    }
+    if (!function) {
+      clang::ASTContext &context = owner.getASTContext();
+      const clang::SourceLocation location = owner.getLocation();
+      const clang::QualType type = context.getFunctionType(
+          context.VoidTy, {}, clang::FunctionProtoType::ExtProtoInfo());
+      function = clang::FunctionDecl::Create(
+          context, owner.getDeclContext(), location, location,
+          &context.Idents.get(statement_prefix.str() +
+                              std::to_string(generation++)),
+          type, context.getTrivialTypeSourceInfo(type, location),
+          clang::SC_Static);
+      function->setImplicit();
+    }
+    return function;
+  }
+};
+
+// A lambda that is still being parsed keeps the statement as its context:
+// capturing a variable walks from its call operator out to the statement
+// through it. Such a closure is collected in `open` and only lent to the
+// function while a declaration delivered inside its body is generated.
+void adopt_statement_closures(clang::TopLevelStmtDecl &statement,
+                              StatementHome &home,
+                              std::vector<clang::CXXRecordDecl *> *open) {
+  for (clang::Decl *declaration : statement.decls()) {
+    auto *closure = llvm::dyn_cast<clang::CXXRecordDecl>(declaration);
+    if (!closure || !closure->isLambda() ||
+        closure->getDeclContext() != &statement)
+      continue;
+    if (!closure->isCompleteDefinition()) {
+      if (!open)
+        continue;
+      open->push_back(closure);
+    }
+    closure->setDeclContext(home.of(statement));
+    closure->setLexicalDeclContext(&statement);
+  }
+}
+
+// The statement being parsed, when a declaration is delivered in the middle of
+// one: a constexpr function template is instantiated, and handed to code
+// generation, at its first use.
+clang::TopLevelStmtDecl *open_statement(const clang::Sema &sema) {
+  for (const clang::Scope *scope = sema.getCurScope(); scope;
+       scope = scope->getParent())
+    if (auto *statement = llvm::dyn_cast_or_null<clang::TopLevelStmtDecl>(
+            scope->getEntity()))
+      return statement;
+  return nullptr;
+}
+
 class ShadowConsumer : public clang::ASTConsumer {
   clang::CompilerInstance &compiler_;
   unsigned generation_ = 0;
+  StatementHome statement_home_;
+  // Closures of the statement being parsed, lent to code generation.
+  clang::TopLevelStmtDecl *lent_from_ = nullptr;
+  std::vector<clang::CXXRecordDecl *> lent_;
   struct Hidden {
     clang::DeclContext *context;
     clang::NamedDecl *declaration;
@@ -412,10 +495,32 @@ public:
             hide(parent, value);
     }
   }
+  // Code generation names what these two deliveries hand it. This consumer
+  // runs before it, and ClosureReturnConsumer after it.
+  void adopt_closures() {
+    if (!compiler_.hasSema())
+      return;
+    return_closures();
+    if (auto *statement = open_statement(compiler_.getSema())) {
+      lent_from_ = statement;
+      adopt_statement_closures(*statement, statement_home_, &lent_);
+    }
+  }
+  void return_closures() {
+    for (auto *closure : lent_)
+      closure->setDeclContext(lent_from_);
+    lent_.clear();
+  }
+  void HandleCXXStaticMemberVarInstantiation(clang::VarDecl *) override {
+    adopt_closures();
+  }
   bool HandleTopLevelDecl(clang::DeclGroupRef declarations) override {
+    adopt_closures();
     // A directive can be parsed after the last error diagnostic. Remove it
     // before IncrementalParser performs its internal error cleanup too.
     for (auto* declaration : declarations) {
+      if (auto *statement = llvm::dyn_cast<clang::TopLevelStmtDecl>(declaration))
+        adopt_statement_closures(*statement, statement_home_, nullptr);
       if (compiler_.getDiagnostics().hasErrorOccurred())
         detach_new_using_directives(declaration);
       if (!compiler_.getDiagnostics().hasErrorOccurred()) {
@@ -460,10 +565,57 @@ class ShadowAction : public clang::PluginASTAction {
 };
 clang::FrontendPluginRegistry::Add<ShadowAction>
     registration("cpp-repl-shadowing", "version interactive definitions");
+
+// Runs after code generation: gives the closures ShadowConsumer lent to it
+// back to the statement that is still being parsed.
+class ClosureReturnConsumer : public clang::ASTConsumer {
+  clang::CompilerInstance &compiler_;
+  // Both consumers belong to the compiler and are destroyed together.
+  ShadowConsumer *shadow_ = nullptr;
+
+  void return_closures() {
+    if (!shadow_) {
+      std::lock_guard<std::mutex> lock(consumers_mutex);
+      if (auto found = consumers.find(&compiler_); found != consumers.end())
+        shadow_ = found->second;
+    }
+    if (shadow_)
+      shadow_->return_closures();
+  }
+
+public:
+  explicit ClosureReturnConsumer(clang::CompilerInstance &compiler)
+      : compiler_(compiler) {}
+  void HandleCXXStaticMemberVarInstantiation(clang::VarDecl *) override {
+    return_closures();
+  }
+  bool HandleTopLevelDecl(clang::DeclGroupRef) override {
+    return_closures();
+    return true;
+  }
+};
+
+class ClosureReturnAction : public clang::PluginASTAction {
+  std::unique_ptr<clang::ASTConsumer>
+  CreateASTConsumer(clang::CompilerInstance &compiler,
+                    llvm::StringRef) override {
+    return std::make_unique<ClosureReturnConsumer>(compiler);
+  }
+  bool ParseArgs(const clang::CompilerInstance &,
+                 const std::vector<std::string> &) override {
+    return true;
+  }
+  ActionType getActionType() override { return CmdlineAfterMainAction; }
+};
+clang::FrontendPluginRegistry::Add<ClosureReturnAction>
+    closure_registration("cpp-repl-statement-closures",
+                         "return statement closures after code generation");
 } // namespace
 
 void enable_definition_shadowing(clang::CompilerInstance &compiler) {
   compiler.getFrontendOpts().AddPluginActions.push_back("cpp-repl-shadowing");
+  compiler.getFrontendOpts().AddPluginActions.push_back(
+      "cpp-repl-statement-closures");
 }
 
 void capture_semicolon_expressions(clang::CompilerInstance& compiler, bool capture) {

@@ -196,5 +196,74 @@ TEST(ExpressionValuesTest, ParseRecoveryDoesNotAttemptValueCapture) {
   EXPECT_EQ(captured.finish(), "(int) 4\n");
 }
 
+// The closure type of a lambda written in a top-level statement is declared in
+// a context Clang's mangler cannot name. Each input below crashed the compiler
+// once that type reached a mangled name, here as a template argument.
+TEST(ExpressionValuesTest, LambdaPassedToFunctionTemplatePrintsTheCallValue) {
+  std::string error;
+  auto cpp = CppInterpreter::create({}, error);
+  ASSERT_NE(cpp, nullptr) << error;
+  ASSERT_TRUE(cpp->execute(
+      "template <typename T, typename F> T apply(T value, F func) { return func(value); }"));
+  ASSERT_TRUE(cpp->execute("template <typename T, typename F> inline T apply_inline(T value, "
+                           "F func) { return func(value); }"));
+
+  StdoutCapture captured;
+  ASSERT_TRUE(cpp->execute("apply(5, [](int x) { return x * 2; })"));
+  ASSERT_TRUE(cpp->execute("apply(7, [](int x) { return x * 3; });"));
+  ASSERT_TRUE(cpp->execute("apply_inline(5, [](int x) { return x + 1; })"));
+  ASSERT_TRUE(cpp->execute("apply(1.5, [](double x) { return x * 2; })"));
+  // The closure's conversion function is named through the closure type.
+  ASSERT_TRUE(cpp->execute("apply(5, +[](int x) { return x - 1; })"));
+  EXPECT_EQ(captured.finish(), "(int) 10\n(int) 21\n(int) 6\n(double) 3.0\n(int) 4\n");
+
+  // The session is not degraded: later inputs still compile and run.
+  EXPECT_EQ(cpp->evaluate("apply(2, [](int x) { return x * x; })"), "(int) 4\n");
+  ASSERT_TRUE(cpp->execute("int after_lambda_calls = apply(3, [](int x) { return x + 4; });"));
+  EXPECT_EQ(cpp->evaluate("after_lambda_calls"), "(int) 7\n");
+}
+
+TEST(ExpressionValuesTest, LambdasInStatementBlocksReachTemplatesAndCaptureLocals) {
+  std::string error;
+  auto cpp = CppInterpreter::create({}, error);
+  ASSERT_NE(cpp, nullptr) << error;
+  ASSERT_TRUE(cpp->execute("template <class F> int call(F f) { return f(3); }"));
+  ASSERT_TRUE(cpp->execute("template <class F> constexpr int call_now(F f) { return f(3); }"));
+  ASSERT_TRUE(cpp->execute("int out = 0;"));
+
+  ASSERT_TRUE(cpp->execute("{ auto add_one = [](int x) { return x + 1; }; out = call(add_one); }"));
+  EXPECT_EQ(cpp->evaluate("out"), "(int) 4\n");
+  ASSERT_TRUE(cpp->execute("{ int base = 10; call([&](int x) { return base += x; }); out = base; }"));
+  EXPECT_EQ(cpp->evaluate("out"), "(int) 13\n");
+  ASSERT_TRUE(cpp->execute("{ int total = 0; auto add = [&](auto x) { total += x; return total; }; "
+                           "call(add); call(add); out = total; }"));
+  EXPECT_EQ(cpp->evaluate("out"), "(int) 6\n");
+  ASSERT_TRUE(cpp->execute("for (int i = 0; i < 3; ++i) out = call([i](int x) { return x * i; });"));
+  EXPECT_EQ(cpp->evaluate("out"), "(int) 6\n");
+
+  // A constexpr template is instantiated, and handed to code generation, at
+  // its first use: while the outer lambda is still being parsed. The outer
+  // lambda captures a block variable after that instantiation.
+  ASSERT_TRUE(cpp->execute("{ int base = 5; out = call([&](int x) { "
+                           "int inner = call_now([x](int y) { return x + y; }); "
+                           "return inner + base; }); }"));
+  EXPECT_EQ(cpp->evaluate("out"), "(int) 11\n");
+  EXPECT_EQ(cpp->evaluate("call([](int x) { return call_now([x](int y) { return x * y; }); })"),
+            "(int) 9\n");
+}
+
+TEST(ExpressionValuesTest, LambdaAssignedToStdFunctionInAStatement) {
+  std::string error;
+  auto cpp = CppInterpreter::create({}, error);
+  ASSERT_NE(cpp, nullptr) << error;
+  ASSERT_TRUE(cpp->execute("#include <functional>"));
+  ASSERT_TRUE(cpp->execute("std::function<int(int)> stored;"));
+
+  cpp->options().print_values = false;
+  ASSERT_TRUE(cpp->execute("stored = [](int x) { return x + 1; };"));
+  cpp->options().print_values = true;
+  EXPECT_EQ(cpp->evaluate("stored(1)"), "(int) 2\n");
+}
+
 } // namespace
 } // namespace example

@@ -74,10 +74,13 @@ If Clang's CMake package is outside the normal search paths, also pass
 scalar values, pointers and C strings because its built-in value printer is
 not implemented; LLVM 22 uses Clang's value printer.
 
-LLVM 21/22 can crash while mangling a lambda directly in a top-level expression
-([upstream fix](https://github.com/llvm/llvm-project/commit/5835ef200a1fdd0aa92578ee824772eea4143279)).
-Assign the lambda to a variable before calling it, for example
-`auto f = [] { return 4; };` followed by `f()`.
+LLVM 21/22 cannot mangle the name of anything declared inside a top-level
+statement ([upstream fix](https://github.com/llvm/llvm-project/commit/5835ef200a1fdd0aa92578ee824772eea4143279))
+and can crash on it. The REPL works around this for lambdas, so
+`apply(5, [](int x) { return x * 2; })` and
+`std::sort(v.begin(), v.end(), [](int a, int b) { return a > b; });` are safe.
+A class or `static` variable declared directly in a statement block
+(`{ struct S { ... }; ... }`) is not covered: declare it at top level instead.
 
 Pass `-DREPLXX_EXAMPLE_BUILD_TESTS=OFF` to skip the tests (and googletest).
 
