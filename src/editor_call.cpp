@@ -75,7 +75,118 @@ bool can_end_callable(const LexToken& token) {
   return token.text == "++" || token.text == "--";
 }
 
-bool is_call_parenthesis(const std::vector<LexToken>& tokens, std::size_t open_index) {
+// Index of the previous token that is not a comment or preprocessor line.
+// Unlike previous_code, literals count: they end an operand.
+std::size_t previous_non_comment(const std::vector<LexToken>& tokens, std::size_t before) {
+  while (before > 0) {
+    --before;
+    const TokenKind kind = tokens[before].token->kind;
+    if (kind != TokenKind::Comment && kind != TokenKind::Preprocessor) {
+      return before;
+    }
+  }
+  return tokens.size();
+}
+
+// True when the '[' at `square` opens a lambda introducer rather than a
+// subscript or an array bound. A lambda is an operand of nothing: it starts the
+// input, follows an operator or an opening bracket, or follows a keyword that
+// takes an expression. Anything uncertain is a subscript.
+bool starts_lambda_introducer(const std::vector<LexToken>& tokens, std::size_t square) {
+  const std::size_t previous = previous_non_comment(tokens, square);
+  if (previous == tokens.size()) {
+    return true;
+  }
+  const LexToken& token = tokens[previous];
+  const std::string_view text = token.text;
+  switch (token.token->kind) {
+  case TokenKind::Keyword:
+    return text == "return" || text == "co_return" || text == "co_yield" || text == "co_await" ||
+           text == "throw" || text == "case" || text == "else" || text == "do";
+  case TokenKind::Bracket:
+    return is_open(text);
+  case TokenKind::Operator:
+    return text != ">" && text != ">>" && text != "++" && text != "--" && text != "..." &&
+           text != "::";
+  default:
+    return false;
+  }
+}
+
+// True when `close` is a ']' that ends a lambda introducer.
+bool closes_lambda_introducer(const std::vector<LexToken>& tokens,
+                              const std::vector<std::size_t>& matching, std::size_t close) {
+  if (tokens[close].text != "]" || matching[close] == tokens.size()) {
+    return false;
+  }
+  return starts_lambda_introducer(tokens, matching[close]);
+}
+
+// The '<' which opens the template argument list ended by the '>' at `close`,
+// or tokens.size(). Balanced brackets are skipped; an unmatched opener or a
+// statement end means this '>' is not a template closer.
+std::size_t template_open(const std::vector<LexToken>& tokens,
+                          const std::vector<std::size_t>& matching, std::size_t close) {
+  constexpr std::size_t kMaxSteps = 512;
+  int angles = 1;
+  std::size_t steps = 0;
+  for (std::size_t i = close; i > 0 && steps < kMaxSteps; ++steps) {
+    --i;
+    const std::string_view text = tokens[i].text;
+    if (is_close(text)) {
+      if (matching[i] == tokens.size()) {
+        return tokens.size();
+      }
+      i = matching[i];
+      continue;
+    }
+    if (is_open(text) || text == ";") {
+      return tokens.size();
+    }
+    if (text == ">") {
+      ++angles;
+    } else if (text == ">>") {
+      angles += 2;
+    } else if (text == "<" && --angles == 0) {
+      return i;
+    }
+  }
+  return tokens.size();
+}
+
+bool is_cast_keyword(std::string_view word) {
+  return word == "static_cast" || word == "dynamic_cast" || word == "const_cast" ||
+         word == "reinterpret_cast";
+}
+
+// Parentheses which follow a lambda introducer (`[](int x)`, `[]<class T>(T x)`)
+// or a named cast's template arguments (`static_cast<int>(x)`) are not calls.
+bool is_lambda_or_cast_parenthesis(const std::vector<LexToken>& tokens,
+                                   const std::vector<std::size_t>& matching,
+                                   std::size_t previous) {
+  const std::string_view text = tokens[previous].text;
+  if (text == "]") {
+    return closes_lambda_introducer(tokens, matching, previous);
+  }
+  if (text != ">") {
+    return false;
+  }
+  const std::size_t less = template_open(tokens, matching, previous);
+  if (less == tokens.size()) {
+    return false;
+  }
+  const std::size_t before = previous_code(tokens, less);
+  if (before == tokens.size()) {
+    return false;
+  }
+  if (tokens[before].token->kind == TokenKind::Keyword && is_cast_keyword(tokens[before].text)) {
+    return true;
+  }
+  return closes_lambda_introducer(tokens, matching, before);
+}
+
+bool is_call_parenthesis(const std::vector<LexToken>& tokens,
+                         const std::vector<std::size_t>& matching, std::size_t open_index) {
   const std::size_t previous = previous_code(tokens, open_index);
   if (previous == tokens.size()) {
     return false;
@@ -84,7 +195,10 @@ bool is_call_parenthesis(const std::vector<LexToken>& tokens, std::size_t open_i
   if (token.token->kind == TokenKind::String || token.token->kind == TokenKind::Char) {
     return true;
   }
-  return can_end_callable(token);
+  if (!can_end_callable(token)) {
+    return false;
+  }
+  return !is_lambda_or_cast_parenthesis(tokens, matching, previous);
 }
 
 // Returns the index of the '>' or '>>' token which closes a plausible
@@ -216,7 +330,7 @@ std::optional<EditorCall> editor_call_at_cursor(std::string_view text, std::size
   std::size_t selected_close = tokens.size();
   std::size_t latest_open = 0;
   for (std::size_t i = 0; i < tokens.size(); ++i) {
-    if (tokens[i].text != "(" || !is_call_parenthesis(tokens, i)) {
+    if (tokens[i].text != "(" || !is_call_parenthesis(tokens, matching, i)) {
       continue;
     }
     const std::size_t after_open = tokens[i].token->end;

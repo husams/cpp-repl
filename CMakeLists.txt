@@ -413,6 +413,10 @@ if(REPLXX_EXAMPLE_BUILD_TESTS)
     add_test(NAME editor_review_regressions_pty
              COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_review_regressions_pty.py
                      $<TARGET_FILE:cpp-repl>)
+    add_test(NAME editor_multiline_cursor_pty
+             COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_multiline_cursor_pty.py
+                     $<TARGET_FILE:cpp-repl>)
+    set_tests_properties(editor_multiline_cursor_pty PROPERTIES TIMEOUT 240)
     add_test(NAME editor_interaction_pty
              COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_interaction_pty.py
                      $<TARGET_FILE:cpp-repl>)

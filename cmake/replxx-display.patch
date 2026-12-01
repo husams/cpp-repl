@@ -348,7 +348,7 @@ index 22ee748..7fed258 100644
  	int xCursorPos( _prompt.indentation() );
  	int yCursorPos( 0 );
 -	virtual_render( _data.get(), _pos, xCursorPos, yCursorPos );
-+	virtual_render( _display.data(), _displayCursorPosition, xCursorPos, yCursorPos );
++	replxx::virtual_render( _display.data(), _displayCursorPosition, xCursorPos, yCursorPos, _prompt.screen_columns(), 0 );
  
  	// calculate the position of the end of the input line
  	int xEndOfInput( _prompt.indentation() );

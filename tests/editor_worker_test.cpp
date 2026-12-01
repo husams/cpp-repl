@@ -440,6 +440,69 @@ TEST(EditorAnalysisCostTest, SignatureRequestsStillSeeOverloadsAndMembersWithout
   EXPECT_TRUE(has_signature(cpp->signatures("std::string(\"a\").substr("), "substr"));
 }
 
+// Clang reports signature help for every call it unwinds out of, so each item
+// says which opening parenthesis of the analysed text it belongs to.
+TEST(EditorAnalysisCostTest, SignatureItemsNameTheParenthesisTheyDescribe) {
+  auto cpp = make();
+  ASSERT_NE(cpp, nullptr);
+  ASSERT_TRUE(cpp->execute(
+      "template <typename T, typename F> T apply(T value, F func) { return func(value); }\n"
+      "int sig_add(int a, int b) { return a + b; }\n"
+      "int sig_zmul(int m, int n) { return m * n; }\n"));
+  const auto offsets_of = [](const CppInterpreter::Completions& result, const std::string& name) {
+    std::vector<std::size_t> offsets;
+    for (const auto& item : result.signature_items) {
+      if (item.label.find(name) != std::string::npos) {
+        EXPECT_TRUE(item.call_open.has_value()) << item.label;
+        offsets.push_back(item.call_open.value_or(0));
+      }
+    }
+    return offsets;
+  };
+
+  // A lambda parameter list is no call: only apply's own parenthesis is named.
+  const std::string lambda = "apply(5, [](int x";
+  const auto in_lambda = cpp->signatures(lambda);
+  ASSERT_FALSE(in_lambda.signature_items.empty());
+  for (const auto& item : in_lambda.signature_items) {
+    ASSERT_TRUE(item.call_open.has_value()) << item.label;
+    EXPECT_EQ(*item.call_open, lambda.find('(')) << item.label;
+  }
+  EXPECT_FALSE(offsets_of(in_lambda, "apply").empty());
+
+  // A genuinely nested call names its own parenthesis.
+  const std::string nested = "sig_add(1, sig_zmul(";
+  const auto in_nested = cpp->signatures(nested);
+  const auto zmul = offsets_of(in_nested, "sig_zmul");
+  ASSERT_FALSE(zmul.empty());
+  for (const std::size_t offset : zmul) {
+    EXPECT_EQ(offset, nested.find("sig_zmul(") + std::string("sig_zmul").size());
+  }
+  for (const std::size_t offset : offsets_of(in_nested, "sig_add")) {
+    EXPECT_EQ(offset, nested.find('('));
+  }
+
+  // The same callee at two nesting levels: the innermost parenthesis is named.
+  const std::string twice = "sig_add(1, sig_add(2, ";
+  const auto in_twice = cpp->signatures(twice);
+  ASSERT_FALSE(in_twice.signature_items.empty());
+  for (const auto& item : in_twice.signature_items) {
+    EXPECT_EQ(item.call_open, std::optional<std::size_t>(twice.rfind('('))) << item.label;
+  }
+
+  // Inside a cast or a parenthesized expression Clang still reports the
+  // enclosing call, whose parenthesis is the one named: not the nested one.
+  for (const std::string& text : {std::string("sig_add(1, static_cast<int>("),
+                                  std::string("sig_add(1, (2 + ")}) {
+    const auto result = cpp->signatures(text);
+    ASSERT_FALSE(result.signature_items.empty()) << text;
+    for (const auto& item : result.signature_items) {
+      EXPECT_TRUE(has_signature(result, "sig_add")) << text;
+      EXPECT_EQ(item.call_open, std::optional<std::size_t>(text.find('('))) << text;
+    }
+  }
+}
+
 TEST(EditorAnalysisCostTest, AllocationFunctionsStillResolveForNewExpressions) {
   auto cpp = make();
   ASSERT_NE(cpp, nullptr);
