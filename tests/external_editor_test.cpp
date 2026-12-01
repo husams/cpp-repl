@@ -116,6 +116,23 @@ TEST_F(ExternalEditor, MissingFileAndInvalidCodeLeaveSessionUsable) {
   EXPECT_EQ(cpp->evaluate("after_bad_edit"), "(int) 42\n");
 }
 
+TEST_F(ExternalEditor, IncompleteInputIsRejectedWithoutRunning) {
+  const char* const saved[] = {
+      "int open_fn() {\\n  return 1;\\n",
+      "struct Open {\\n  int a;\\n",
+      "!false;\\nint open_after_bang() {\\n",
+  };
+  for (const char* text : saved) {
+    output.str("");
+    script(std::string("printf '") + text + "' > \"$1\"\n");
+    EXPECT_FALSE(edit()) << text;
+    EXPECT_NE(output.str().find("incomplete C++ input"), std::string::npos)
+        << text << "\n" << output.str();
+  }
+  EXPECT_TRUE(cpp->execute("int open_fn = 42;"));
+  EXPECT_EQ(cpp->evaluate("open_fn"), "(int) 42\n");
+}
+
 TEST_F(ExternalEditor, MissingEditorAndTemporaryDirectoryReportErrors) {
   unsetenv("EDITOR");
   EXPECT_FALSE(edit());

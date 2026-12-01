@@ -15,6 +15,7 @@
 
 #include "commands.hpp"
 #include "cpp_interpreter.hpp"
+#include "cpp_lexer.hpp"
 #include "definition_generation.hpp"
 #include "editor_options.hpp"
 #include "execution_guard.hpp"
@@ -95,6 +96,12 @@ bool edit_source(CppInterpreter& cpp, std::ostream& out) {
     return false;
   }
   if (code.find_first_not_of(" \t\r\n") == std::string::npos) return true;
+  // Clang's incremental parser does not stop at the end of input inside an
+  // open block, so incomplete text would hang the session.
+  if (is_incomplete(code)) {
+    out << "error: incomplete C++ input; input was not added\n";
+    return false;
+  }
   // Recorded in the session like typed input (%history, %save, %undo and a
   // restore see it), without the editor's trailing newline.
   return run_cpp_input(cpp, code.substr(0, code.find_last_not_of(" \t\r\n") + 1));
