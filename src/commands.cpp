@@ -631,8 +631,9 @@ const std::vector<CommandInfo>& command_table() {
        "directories and globs load together as one batch (no argument: list added files)"},
       {"%source", CommandKind::Source, " <file.repl>",
        "run a REPL script in the current session"},
-      {"%edit", CommandKind::Edit, "",
-       "edit new C++ input in $EDITOR, then run it in the session"},
+      {"%edit", CommandKind::Edit, " [file]",
+       "edit C++ input in $EDITOR, then run it in the session (file: edit or "
+       "create that file and keep it; no argument: a temporary file)"},
       {"%reload", CommandKind::Reload, " [path ...]",
        "reload added C++ files and user headers (no argument: reload all)"},
       {"%compile-opts", CommandKind::CompileOpts, " [file]",
@@ -871,6 +872,11 @@ ParsedCommand parse_command(std::string_view text, bool allow_shell) {
       if (cmd.paths.size() != 1)
         set_error(cmd, "expected one script filename", {cmd.arg_begin, text.size()});
       break;
+    case CommandKind::Edit:
+      parse_paths(text, cmd);
+      if (cmd.paths.size() > 1)
+        set_error(cmd, "expected at most one filename", {cmd.arg_begin, text.size()});
+      break;
     case CommandKind::GenerateDefines:
     case CommandKind::PrepareDefines:
       parse_definition_options(text, cmd);
@@ -947,7 +953,6 @@ ParsedCommand parse_command(std::string_view text, bool allow_shell) {
     case CommandKind::CommitDefines:
     case CommandKind::CancelDefines:
     case CommandKind::Paths:
-    case CommandKind::Edit:
     case CommandKind::Clear:
     case CommandKind::RestoreSession:
     case CommandKind::Reset:

@@ -102,11 +102,21 @@ TEST(Dispatch, BangStreamsBothOutputsAndReportsFailureAfterOutput) {
   EXPECT_NE(out.str().find("terminated by signal"), std::string::npos);
 }
 
-TEST(Grammar, EditTakesNoArguments) {
+TEST(Grammar, EditTakesAnOptionalFilename) {
   const auto cmd = parse_command("  %edit  ");
   EXPECT_EQ(cmd.kind, CommandKind::Edit);
   EXPECT_TRUE(cmd.error.empty());
-  EXPECT_EQ(parse_command("%edit file.cpp").error, "%edit takes no arguments");
+  EXPECT_TRUE(cmd.paths.empty());
+  const auto named = parse_command("%edit file.cpp ");
+  EXPECT_TRUE(named.error.empty()) << named.error;
+  ASSERT_EQ(named.paths.size(), 1u);
+  EXPECT_EQ(named.paths.front().value, "file.cpp");
+  const auto quoted = parse_command(R"(%edit "my file.cpp")");
+  EXPECT_TRUE(quoted.error.empty()) << quoted.error;
+  ASSERT_EQ(quoted.paths.size(), 1u);
+  EXPECT_EQ(quoted.paths.front().value, "my file.cpp");
+  EXPECT_EQ(parse_command("%edit a.cpp b.cpp").error, "expected at most one filename");
+  EXPECT_FALSE(parse_command(R"(%edit "open.cpp)").error.empty());
   EXPECT_TRUE(contains(command_names(), "%edit"));
 }
 

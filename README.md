@@ -429,6 +429,17 @@ A leading `!` selects the shell; parenthesize a C++ negation, such as `(!x)`.
   It is recorded as one C++ input, so `%history`, `%save`, `%undo` and
   `--restore` see it. `--json` refuses `%edit`, because the output stream and
   the terminal are not the editor's. It is never paged.
+- `%edit <file>` - the same, on a file you keep: open `<file>` with `$EDITOR`,
+  creating it when it does not exist, then run its contents as C++ input. The
+  file is never deleted, whether the input ran, failed to compile, was
+  incomplete, or the editor failed. Quote a path with spaces
+  (`%edit "my notes.cpp"`); a relative path uses the session's working
+  directory and `~/` is your home directory; Tab completes the path. Leaving
+  the editor without saving a new file, or saving an empty one, leaves the
+  session unchanged. Every `%edit <file>` runs the whole file again as one new
+  input, so reopening a file whose definitions are already in the session
+  reports redefinitions: keep in it only what you want to run next, or use
+  `%add` and `%reload` for a source file that is edited and reloaded.
 
 - `%add [file|dir|glob ...] [--recursive] [--exclude <regex>] [--from-db] [--dry-run] [--keep-going] [--verbose] [--with-main] [--no-probe]` -
   parse and run C++ source files in the session, as if
@@ -851,7 +862,7 @@ lib       := "%lib" { path }
 libs      := "%libs" [ "all" ] [ regex ]
 paths     := "%paths"
 libinfo   := "%libinfo" library
-edit      := "%edit"
+edit      := "%edit" [ path ]
 add       := "%add" { path | option }
 option    := "--recursive" | "--from-db" | "--dry-run" | "--keep-going" | "--verbose"
             | "--with-main" | "--no-probe" | "--exclude" regex

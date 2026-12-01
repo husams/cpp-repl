@@ -29,8 +29,11 @@
 namespace example {
 namespace {
 
-// Run outside replxx's input loop so terminal editors inherit cooked input.
-bool edit_source(CppInterpreter& cpp, std::ostream& out) {
+// %edit [file]: edits C++ input with $EDITOR, then runs it in the session.
+// Without a file the text lives in a temporary file that is deleted afterwards;
+// a named file is created or edited in place and kept. Run outside replxx's
+// input loop so terminal editors inherit cooked input.
+bool edit_source(CppInterpreter& cpp, const ParsedCommand& cmd, std::ostream& out) {
   if (!session_context().external_editor) {
     out << "error: %edit is not available with --json\n";
     return false;
@@ -40,35 +43,51 @@ bool edit_source(CppInterpreter& cpp, std::ostream& out) {
     out << "error: EDITOR is not set; set it to an editor command (for example, vi or code --wait)\n";
     return false;
   }
+  const bool named = !cmd.paths.empty();
+  const char* const what = named ? "file" : "editor temporary file";
   std::error_code ec;
-  const char* tmp = std::getenv("TMP");
-  const auto directory = tmp && *tmp ? std::filesystem::path(tmp)
-                                     : std::filesystem::temp_directory_path(ec);
-  if (ec) {
-    out << "error: cannot find temporary directory: " << ec.message() << '\n';
-    return false;
+  std::string path;
+  if (named) {
+    path = expand_home(cmd.paths.front().value);
+    if (std::filesystem::is_directory(path, ec)) {
+      out << "error: '" << path << "' is a directory\n";
+      return false;
+    }
+  } else {
+    const char* tmp = std::getenv("TMP");
+    const auto directory = tmp && *tmp ? std::filesystem::path(tmp)
+                                       : std::filesystem::temp_directory_path(ec);
+    if (ec) {
+      out << "error: cannot find temporary directory: " << ec.message() << '\n';
+      return false;
+    }
+    path = (directory / "cpp-repl-edit-XXXXXX.cpp").string();
+    const int fd = mkstemps(path.data(), 4);
+    if (fd == -1) {
+      out << "error: cannot create editor temporary file: " << std::strerror(errno) << '\n';
+      return false;
+    }
+    close(fd);
   }
-  std::string path = (directory / "cpp-repl-edit-XXXXXX.cpp").string();
-  const int fd = mkstemps(path.data(), 4);
-  if (fd == -1) {
-    out << "error: cannot create editor temporary file: " << std::strerror(errno) << '\n';
-    return false;
-  }
+  // Only the temporary file is removed; a named file is the user's to keep.
   struct Cleanup {
     const std::string& path;
     std::ostream& out;
+    bool enabled;
     ~Cleanup() {
+      if (!enabled) return;
       std::error_code error;
       std::filesystem::remove(path, error);
       if (error) out << "error: cannot remove editor temporary file '" << path
                      << "': " << error.message() << '\n';
     }
-  } cleanup{path, out};
-  close(fd);
+  } cleanup{path, out, !named};
 
-  // EDITOR is a shell command (and can contain flags). Quote only the path.
+  // EDITOR is a shell command (and can contain flags). Quote only the path;
+  // "./" keeps a name that starts with '-' from being read as an editor option.
+  const std::string argument = named && path.front() == '-' ? "./" + path : path;
   std::string quoted = "'";
-  for (char c : path) quoted += c == '\'' ? "'\\''" : std::string(1, c);
+  for (char c : argument) quoted += c == '\'' ? "'\\''" : std::string(1, c);
   quoted += '\'';
   out.flush();
   const int status = std::system((std::string(editor) + " " + quoted).c_str());
@@ -84,15 +103,18 @@ bool edit_source(CppInterpreter& cpp, std::ostream& out) {
     out << "; input was not added\n";
     return false;
   }
+  // Leaving the editor without saving a new named file is not an error: there
+  // is nothing to run.
+  if (named && !std::filesystem::exists(path, ec)) return true;
   std::ifstream file(path, std::ios::binary);
   if (!file) {
-    out << "error: cannot read editor temporary file '" << path << "'\n";
+    out << "error: cannot read " << what << " '" << path << "'\n";
     return false;
   }
   const std::string code{std::istreambuf_iterator<char>(file),
                          std::istreambuf_iterator<char>()};
   if (file.bad()) {
-    out << "error: failed reading editor temporary file '" << path << "'\n";
+    out << "error: failed reading " << what << " '" << path << "'\n";
     return false;
   }
   if (code.find_first_not_of(" \t\r\n") == std::string::npos) return true;
@@ -301,7 +323,7 @@ CommandResult execute_command_unguarded(LibraryManager& libs, CppInterpreter& cp
     }
   }
   if (cmd.kind == CommandKind::Edit && cmd.error.empty()) {
-    return {true, edit_source(cpp, out)};
+    return {true, edit_source(cpp, cmd, out)};
   }
   if (cmd.kind == CommandKind::Add && cmd.error.empty()) {
     return {true, add_sources(cpp, cmd, out)};

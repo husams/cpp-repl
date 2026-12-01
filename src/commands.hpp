@@ -35,7 +35,8 @@ namespace example {
 //   option    := "--recursive" | "--from-db" | "--dry-run" | "--keep-going"
 //              | "--verbose" | "--with-main" | "--no-probe" | "--exclude" regex
 //   source    := "%source" path
-//   edit      := "%edit"                        edit new C++ input with $EDITOR
+//   edit      := "%edit" [ path ]               edit C++ input with $EDITOR; a
+//                                                path is kept, else a temporary file
 //   reload    := "%reload" { path }              no argument: reload all
 //   compile-opts := "%compile-opts" [ file ]
 //   add-compile-opt := "%add-compile-opt" [ file ] flag { flag-or-value }

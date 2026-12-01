@@ -65,7 +65,7 @@ const HelpEntry kEntries[] = {
     {"%hooks", kHooks, "%hooks"},
     {"%set", kSession, "%set print_values = false"},
     {"%time", kSession, "%time fib(30)"},
-    {"%edit", kSession, "%edit"},
+    {"%edit", kSession, "%edit scratch.cpp"},
     {"%history", kSession, "%history 5"},
     {"%save", kSession, "%save session.repl"},
     {"%restore-session", kSession, "%restore-session"},

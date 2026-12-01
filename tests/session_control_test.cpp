@@ -255,6 +255,17 @@ TEST_F(SessionControl, EditedInputIsRecordedLikeTypedInput) {
   EXPECT_FALSE(cpp_->evaluate("edit_fn()").has_value()) << "the edited function is gone";
 }
 
+TEST_F(SessionControl, NamedEditIsRecordedAsItsTextNotAsTheCommand) {
+  const fs::path file = directory_ / "named_edit.cpp";
+  FakeEditor editor(directory_, "printf 'int named_edit_fn() { return 42; }\\n' > \"$1\"");
+  bool ok = false;
+  run("%edit " + file.string(), &ok);
+  EXPECT_TRUE(ok);
+  EXPECT_TRUE(fs::exists(file));
+  EXPECT_EQ(session("%history"), "   1  int named_edit_fn() { return 42; }\n");
+  EXPECT_EQ(journal_.accepted().back().kind, InputKind::Cpp);
+}
+
 TEST_F(SessionControl, FailedAndEmptyEditsAreNotRecorded) {
   bool ok = true;
   {
