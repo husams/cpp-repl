@@ -88,6 +88,38 @@ TEST(ExpressionValuesTest, OmitsValuesForVoidDeclarationsAndControlFlow) {
   EXPECT_EQ(cpp->evaluate("control_effects"), "(int) 2\n");
 }
 
+TEST(ExpressionValuesTest, SemicolonStreamExpressionsPrintOnlyTheirOwnOutput) {
+  std::string error;
+  auto cpp = CppInterpreter::create({}, error);
+  ASSERT_NE(cpp, nullptr) << error;
+  ASSERT_TRUE(cpp->execute("#include <iostream>\n#include <sstream>"));
+  ASSERT_TRUE(cpp->execute("std::istringstream stream_input(\"7 8\"); int stream_value = 0;"));
+  ASSERT_TRUE(cpp->execute("std::ostringstream stream_output;"));
+
+  StdoutCapture captured;
+  ASSERT_TRUE(cpp->execute("std::cout << \"hello\" << std::endl;"));
+  ASSERT_TRUE(cpp->execute("stream_input >> stream_value;"));
+  ASSERT_TRUE(cpp->execute("stream_output << stream_value;"));
+  ASSERT_TRUE(cpp->execute("std::cout.flush();"));
+  // The value of the last expression still prints when it is not a stream.
+  ASSERT_TRUE(cpp->execute("std::cout << \"sum \" << std::flush; stream_value + 1;"));
+  const std::string output = captured.finish();
+  EXPECT_EQ(output, "hello\nsum (int) 8\n");
+  EXPECT_EQ(cpp->evaluate("stream_output.str() == \"7\""), "(bool) true\n");
+}
+
+TEST(ExpressionValuesTest, StreamExpressionWithoutSemicolonStillPrintsTheStream) {
+  std::string error;
+  auto cpp = CppInterpreter::create({}, error);
+  ASSERT_NE(cpp, nullptr) << error;
+  ASSERT_TRUE(cpp->execute("#include <iostream>"));
+
+  StdoutCapture captured;
+  ASSERT_TRUE(cpp->execute("std::cout << \"hello\" << std::endl"));
+  const std::string output = captured.finish();
+  EXPECT_EQ(output.rfind("hello\n(std::", 0), 0u) << output;
+}
+
 TEST(ExpressionValuesTest, OptionCanSuppressAndRestoreSemicolonValues) {
   std::string error;
   auto cpp = CppInterpreter::create({}, error);
