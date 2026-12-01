@@ -421,7 +421,9 @@ A leading `!` selects the shell; parenthesize a C++ negation, such as `(!x)`.
   `export EDITOR="code --wait"`. Editor arguments and shell quoting are supported;
   GUI editors must use their wait option so they do not return before editing
   finishes. An unset or empty `$EDITOR` reports an error. Empty input leaves
-  the session unchanged. An editor failure does not run the file; temporary
+  the session unchanged. Incomplete input (an unclosed bracket, string or
+  comment, or a trailing operator) is reported as an error and not run. An
+  editor failure does not run the file; temporary
   files are also deleted on editor, read, or compilation failure. Edited input
   is retained in the session, not registered as a file for `%add` or `%reload`.
   It is recorded as one C++ input, so `%history`, `%save`, `%undo` and
