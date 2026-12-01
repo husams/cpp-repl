@@ -445,6 +445,21 @@ std::string selected_identity_for(const EditorCall& call, const SelectedSignatur
 CppInterpreter::Completions completions_at_cursor(CppInterpreter& cpp, const std::string& text,
                                                   std::size_t cursor);
 
+// Clang also reports signature help for the enclosing calls when the cursor is
+// inside a nested parenthesis, so the candidates of one analysis can belong to
+// several calls. Keeps those of the call opened at `open`; candidates whose
+// parenthesis Clang did not place in the edited text stay.
+std::vector<CompletionItem> signatures_of_call(const std::vector<CompletionItem>& items,
+                                               std::size_t open) {
+  std::vector<CompletionItem> kept;
+  for (const auto& item : items) {
+    if (!item.call_open || *item.call_open == open) {
+      kept.push_back(item);
+    }
+  }
+  return kept;
+}
+
 const CompletionItem* selected_signature(const CppInterpreter::Completions& result,
                                          const std::string& identity) {
   if (!identity.empty()) {
@@ -535,7 +550,8 @@ std::vector<CompletionItem> signatures_for_call(CppInterpreter& cpp, const std::
   if (!completion) {
     return {};
   }
-  CachedSignature entry{identity, prefix, completion->signature_items};
+  CachedSignature entry{identity, prefix,
+                        signatures_of_call(completion->signature_items, call.open)};
   cache[call.open] = std::move(entry);
   return cache[call.open].signatures;
 }
@@ -653,8 +669,9 @@ bool open_overload_menu(CppInterpreter& cpp, const std::string& text, std::size_
   }
 
   const auto result = cpp.complete(text.substr(0, context));
-  const auto& source_items =
-      result.signature_items.size() >= 2 ? result.signature_items : result.items;
+  const auto signature_items =
+      call ? signatures_of_call(result.signature_items, call->open) : result.signature_items;
+  const auto& source_items = signature_items.size() >= 2 ? signature_items : result.items;
   std::vector<CompletionItem> items;
   std::unordered_set<std::string> callable_names;
   for (const auto& item : source_items) {
@@ -669,7 +686,7 @@ bool open_overload_menu(CppInterpreter& cpp, const std::string& text, std::size_
     // Clang's signature list is already scoped to the callable being edited.
     // Trust it when it resolves to one family; lexical callee extraction below
     // handles ordinary calls and remains the safer fallback for mixed results.
-    if (result.signature_items.size() >= 2 && callable_names.size() == 1) {
+    if (signature_items.size() >= 2 && callable_names.size() == 1) {
       callable_name = *callable_names.begin();
     } else {
       std::size_t end = call->open;
@@ -1091,8 +1108,10 @@ void configure(Replxx& rx, CppInterpreter& cpp) {
                                              const CompletionItem& signature) {
     prune_signature_cache(*signature_cache, source);
     *signature_cache_text = source;
+    CompletionItem seeded = signature;
+    seeded.call_open = call_open;
     (*signature_cache)[call_open] = {
-        signature.identity, source.substr(0, call_open + 1), {signature}};
+        signature.identity, source.substr(0, call_open + 1), {std::move(seeded)}};
     *selected_text = source;
     *last_input = source;
     *last_edit = std::chrono::steady_clock::now() - std::chrono::milliseconds(200);
@@ -1386,7 +1405,8 @@ void configure(Replxx& rx, CppInterpreter& cpp) {
     if (!frame) {
       return false;
     }
-    const auto result = cpp.signatures(text.substr(0, cursor));
+    auto result = cpp.signatures(text.substr(0, cursor));
+    result.signature_items = signatures_of_call(result.signature_items, frame->open);
     const auto* signature =
         selected_signature(result, selected_identity_for(*frame, *selected_identity));
     if (signature == nullptr || signature->parameters.empty()) {

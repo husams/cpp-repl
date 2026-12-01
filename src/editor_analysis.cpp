@@ -694,18 +694,35 @@ public:
     }
   }
 
-  void ProcessOverloadCandidates(clang::Sema&, unsigned argument, OverloadCandidate* candidates,
-                                 unsigned count, clang::SourceLocation, bool) override {
+  void ProcessOverloadCandidates(clang::Sema& sema, unsigned argument,
+                                 OverloadCandidate* candidates, unsigned count,
+                                 clang::SourceLocation open_loc, bool) override {
     result_.active_parameter = argument;
+    // Clang reports signature help for the enclosing call(s) as the parser
+    // unwinds out of a nested parenthesis, so each invocation says which '(' it
+    // belongs to. The analysed main file is exactly `code_` plus a suffix.
+    std::optional<std::size_t> call_open;
+    const auto& source = sema.getSourceManager();
+    if (open_loc.isValid() && open_loc.isFileID() &&
+        source.getFileID(open_loc) == source.getMainFileID()) {
+      const std::size_t offset = source.getFileOffset(open_loc);
+      if (offset < code_.size()) {
+        call_open = offset;
+      }
+    }
     for (unsigned i = 0; i < count; ++i) {
       if (const auto* function = candidates[i].getFunction()) {
-        const auto item = describe(function);
+        auto item = describe(function);
+        item.call_open = call_open;
         result_.signatures.push_back(item.label + " -> " + item.detail);
         const auto duplicate =
             std::find_if(result_.signature_items.begin(), result_.signature_items.end(),
-                         [&](const auto& existing) { return existing.identity == item.identity; });
+                         [&](const auto& existing) {
+                           return existing.identity == item.identity &&
+                                  existing.call_open == item.call_open;
+                         });
         if (duplicate == result_.signature_items.end()) {
-          result_.signature_items.push_back(item);
+          result_.signature_items.push_back(std::move(item));
         }
       }
     }
@@ -2209,7 +2226,10 @@ EditorAnalysis analyze_editor(std::unique_ptr<clang::CompilerInstance> compiler,
   result.signatures.erase(std::unique(result.signatures.begin(), result.signatures.end()),
                           result.signatures.end());
   std::sort(result.signature_items.begin(), result.signature_items.end(),
-            [](const auto& lhs, const auto& rhs) { return lhs.identity < rhs.identity; });
+            [](const auto& lhs, const auto& rhs) {
+              return std::tie(lhs.identity, lhs.call_open) <
+                     std::tie(rhs.identity, rhs.call_open);
+            });
   return result;
 }
 } // namespace example

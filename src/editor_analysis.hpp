@@ -50,6 +50,10 @@ struct CompletionItem {
   bool insert_call = true;
   std::vector<CompletionParameter> parameters;
   bool variadic = false;
+  // Signature help only: byte offset in the analysed text of the opening '('
+  // (or '{') whose arguments the signature describes. Unset when Clang does not
+  // place it in the edited text, for example inside a macro expansion.
+  std::optional<std::size_t> call_open;
 };
 
 struct SemanticToken {
