@@ -186,6 +186,84 @@ TEST_F(CppInterpreterTest, TypeCommandReadsDeclaredTypesWithoutExecuting) {
   EXPECT_EQ(cpp_->evaluate("type_cmd::x"), "(int) 0\n");
 }
 
+TEST(TypeQueryTest, ResolvesTemplateTypesAndMetafunctionsInCpp17) {
+  std::string error;
+  auto cpp = CppInterpreter::create({"-std=c++17"}, error);
+  ASSERT_NE(cpp, nullptr) << error;
+  ASSERT_TRUE(cpp->execute("#include <type_traits>\n#include <tuple>\n#include <vector>"));
+  ASSERT_TRUE(cpp->execute(
+      "namespace meta_query { template<class T> struct remove_pointer { using type = T; }; "
+      "template<class T> struct remove_pointer<T*> { using type = T; }; "
+      "template<class T> using result = typename remove_pointer<T>::type; "
+      "template<class T> constexpr bool pointer = false; "
+      "template<class T> constexpr bool pointer<T*> = true; "
+      "template<> constexpr bool pointer<void> = true; "
+      "template<int N> struct number {}; "
+      "template<class T> struct box { T value; }; "
+      "int calls = 0; double f() { ++calls; return 1; } }"));
+  LibraryManager libs;
+  for (const auto& entry : std::vector<std::pair<std::string, std::string>>{
+           {"std::remove_reference<int&>::type", "(int)\n"},
+           {"std::remove_cv_t<const volatile int>", "(int)\n"},
+           {"std::add_pointer_t<const int>", "(const int *)\n"},
+           {"std::common_type_t<short, int, double>", "(double)\n"},
+           {"std::enable_if_t<std::is_integral_v<int>, long>", "(long)\n"},
+           {"std::conditional_t<true, int, double>", "(int)\n"},
+           {"std::tuple_element_t<1, std::tuple<int, double>>", "(double)\n"},
+           {"std::vector<int>", "(std::vector<int>)\n"},
+           {"meta_query::remove_pointer<const int*>::type", "(const int)\n"},
+           {"meta_query::result<int*>", "(int)\n"},
+           {"std::conditional_t<meta_query::pointer<int*>, int, double>", "(int)\n"},
+           {"std::conditional_t<meta_query::pointer<int>, int, double>", "(double)\n"},
+           {"std::conditional_t<meta_query::pointer<void>, int, double>", "(int)\n"},
+           {"typename meta_query::remove_pointer<int*>::type", "(int)\n"},
+           {"meta_query::box<double>", "(meta_query::box<double>)\n"},
+           {"meta_query::number<1 + 2>", "(meta_query::number<3>)\n"},
+           {"const unsigned long &", "(const unsigned long &)\n"},
+           {"int (*)(int, double)", "(int (*)(int, double))\n"},
+           {"decltype(meta_query::f())", "(double)\n"},
+           {"decltype(++meta_query::calls)", "(int &)\n"}}) {
+    std::ostringstream out;
+    EXPECT_TRUE(execute_command(libs, *cpp, parse_command("%type " + entry.first), out).ok)
+        << entry.first << ": " << out.str();
+    EXPECT_EQ(out.str(), entry.second) << entry.first;
+  }
+  EXPECT_EQ(cpp->evaluate("meta_query::calls"), "(int) 0\n");
+  const auto names = cpp->symbol_names();
+  EXPECT_EQ(std::find(names.begin(), names.end(), "__cpp_repl_type_query"), names.end());
+  ASSERT_TRUE(cpp->execute("meta_query::box<double> after_query{4.5};"));
+  EXPECT_EQ(cpp->evaluate("after_query.value == 4.5"), "(bool) true\n");
+}
+
+TEST(TypeQueryTest, FailedInstantiationPreservesSessionAndAllowsLaterSpecialization) {
+  std::string error;
+  auto cpp = CppInterpreter::create({"-std=c++17"}, error);
+  ASSERT_NE(cpp, nullptr) << error;
+  ASSERT_TRUE(cpp->execute("#include <type_traits>\n#include <string>"));
+  ASSERT_TRUE(cpp->execute(
+      "namespace query_recovery { template<class T> struct checked { "
+      "static_assert(sizeof(T) == 1, \"one byte required\"); using type = T; }; "
+      "template<class T> struct deferred { using type = T; }; int value = 7; }"));
+  for (const auto& input : {"std::enable_if_t<false, int>", "std::vector<",
+                            "query_recovery::checked<int>::type", "query_recovery::missing",
+                            "std::remove_reference", "int; int query_leaked = 1;",
+                            "int\n#define QUERY_LEAKED 1", "int extra", "query_recovery"}) {
+    EXPECT_FALSE(cpp->symbol_type(input, error)) << input;
+    EXPECT_FALSE(error.empty()) << input;
+    EXPECT_EQ(cpp->evaluate("query_recovery::value"), "(int) 7\n");
+  }
+  EXPECT_EQ(cpp->symbol_type("query_recovery::deferred<int>::type", error), "(int)\n");
+  ASSERT_TRUE(cpp->execute("namespace query_recovery { template<> struct deferred<int> { "
+                           "using type = double; }; }"));
+  EXPECT_EQ(cpp->symbol_type("query_recovery::deferred<int>::type", error), "(double)\n");
+  EXPECT_EQ(cpp->symbol_type("query_recovery::checked<char>::type", error), "(char)\n");
+  EXPECT_TRUE(error.empty());
+  ASSERT_TRUE(cpp->execute("std::string after_failed_query = \"still working\";"));
+  EXPECT_EQ(cpp->evaluate("after_failed_query.c_str()"), "(const char *) \"still working\"\n");
+  EXPECT_FALSE(cpp->symbol_type("query_leaked", error));
+  ASSERT_TRUE(cpp->execute("#ifdef QUERY_LEAKED\n#error leaked macro\n#endif"));
+}
+
 TEST_F(CppInterpreterTest, KeepsDeclarationsAcrossInputs) {
   EXPECT_EQ(cpp_->evaluate("int twice(int x) { return x * 2; }"), "");
   EXPECT_EQ(cpp_->evaluate("int n = 21;"), "");

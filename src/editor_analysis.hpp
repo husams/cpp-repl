@@ -115,4 +115,10 @@ EditorAnalysis analyze_editor(std::unique_ptr<clang::CompilerInstance> compiler,
                               const std::vector<std::string>& identifier_names = {});
 const char* semantic_kind_name(SemanticKind kind);
 
+// Resolve a type-id against session declarations in a disposable syntax-only
+// compiler. Template instantiation never changes the running interpreter.
+std::optional<std::string> resolve_type_query(
+    std::unique_ptr<clang::CompilerInstance> compiler,
+    clang::CompilerInstance& session, const std::string& type, std::string& error);
+
 } // namespace example

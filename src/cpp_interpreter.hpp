@@ -165,7 +165,8 @@ class CppInterpreter {
   // Symbol metadata (all overloads for a name) and available JIT addresses.
   // Does not parse/evaluate user expressions or call the inspected symbol.
   std::optional<std::string> symbol_info(const std::string& name, std::string& error);
-  // Declared types only: no expression evaluation or JIT/native lookup.
+  // Declared symbol types or resolved C++ type-ids (including metafunctions).
+  // No expression evaluation or JIT/native lookup.
   std::optional<std::string> symbol_type(const std::string& name, std::string& error);
   // Disassemble emitted function bodies without calling them; names may select
   // multiple overloads, while typed signatures and mangled names select one.

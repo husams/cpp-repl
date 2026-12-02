@@ -505,7 +505,8 @@ void parse_inspection_operand(std::string_view text, ParsedCommand& cmd, bool re
     if (required) set_error(cmd, cmd.kind == CommandKind::LibInfo ? "missing library name" : "missing symbol name", {begin, begin});
     return;
   }
-  auto end = text.find_first_of(kBlank, begin);
+  auto end = cmd.kind == CommandKind::Type ? text.find_last_not_of(kBlank) + 1
+                                          : text.find_first_of(kBlank, begin);
   if (end == std::string_view::npos) end = text.size();
   std::string value;
   if (text[begin] == '\'' || text[begin] == '"') {
@@ -515,12 +516,13 @@ void parse_inspection_operand(std::string_view text, ParsedCommand& cmd, bool re
     value = std::string(text.substr(begin + 1, close - begin - 1));
   } else value = std::string(text.substr(begin, end - begin));
   cmd.symbol = Operand{std::move(value), {begin, end}};
-  if ((cmd.kind == CommandKind::Demangle || cmd.kind == CommandKind::DefineVariable) &&
+  if ((cmd.kind == CommandKind::Type || cmd.kind == CommandKind::Demangle || cmd.kind == CommandKind::DefineVariable) &&
       cmd.symbol->value.empty())
     set_error(cmd, "missing symbol name", {begin, end});
   const auto extra = skip_blank(text, end);
   if (extra < text.size()) set_error(cmd, cmd.name + " takes one " +
-      ((cmd.kind == CommandKind::Info || cmd.kind == CommandKind::Demangle ||
+      (cmd.kind == CommandKind::Type ? "symbol or type" :
+       (cmd.kind == CommandKind::Info || cmd.kind == CommandKind::Demangle ||
         cmd.kind == CommandKind::DefineVariable) ?
           "symbol name" : "library name or regex"), {extra, text.size()});
 }
@@ -657,8 +659,8 @@ const std::vector<CommandInfo>& command_table() {
        "show symbol declarations, types, locations and JIT addresses"},
       {"%syminfo", CommandKind::Info, " <symbol>",
        "show symbol definitions, imports and reference sites"},
-      {"%type", CommandKind::Type, " <symbol>",
-       "print a symbol's declared type (functions: (parameters) -> result)"},
+      {"%type", CommandKind::Type, " <symbol or type>",
+       "print a declared type or resolve a C++ type (including template metafunctions)"},
       {"%asm", CommandKind::Asm, " <symbol>",
        "dump assembly for a function or method (name, signature or mangled name)"},
       {"%ir", CommandKind::Ir, " <symbol>",
