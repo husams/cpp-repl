@@ -234,10 +234,27 @@ command does not run. Symbol names and regex filters given to `%syminfo`,
 `%type`, `%asm`, `%ir`, `%ast`, `%libs`, `%libinfo` and `%symbols` may be at most 16,384
 characters.
 
-`%type <symbol>` prints a declared type without evaluating the symbol. Functions
+`%type <symbol or type>` prints a declared type without evaluating the symbol. Functions
 use `(parameter types) -> return type`; a bare overloaded name prints one line
 per overload. Qualified names, members, aliases and typed overload selectors use
-the same AST lookup as `%syminfo`; quote selectors containing spaces.
+the same AST lookup as `%syminfo`. Type-ids also accept template specializations,
+alias templates, nested metafunction results (`::type`), and `decltype(...)`.
+Include the relevant headers first. Spaces are accepted without quotes; quoting
+the entire operand remains supported. Type-id queries print the resolved
+canonical type and instantiate templates in a disposable compiler without
+executing expressions or adding declarations to the session. A bare template
+requiring arguments is not a type; supply its arguments. To inspect a trait's
+value, enter its `::value` expression as ordinary REPL input.
+
+```cpp
+#include <type_traits>
+%type std::remove_reference<int&>::type
+// (int)
+%type std::conditional_t<true, int, double>
+// (int)
+%type std::add_pointer_t<const int>
+// (const int *)
+```
 
 ```text
 int x = 0;
@@ -870,7 +887,7 @@ try       := "%try" cpp-code                   single physical line
 hooks     := "%hooks"
 info      := "%info" symbol
 syminfo   := "%syminfo" symbol
-type      := "%type" symbol
+type      := "%type" (symbol | type-id)
 asm       := "%asm" symbol
 ir        := "%ir" symbol
 ast       := "%ast" symbol

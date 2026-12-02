@@ -48,7 +48,7 @@ namespace example {
 //                [ "include-parents" ("true" | "false") ]
 //   access    := "public" | "private" | "protected" | "all"
 //   info      := "%info" symbol                  qualified or mangled name
-//   type      := "%type" symbol                  print the declared type
+//   type      := "%type" (symbol | type-id)      print/resolve a C++ type
 //   asm       := "%asm" symbol                   disassemble a function or method
 //   ir        := "%ir" symbol                    LLVM IR of a function or method
 //   ast       := "%ast" symbol                   Clang AST dump of a declaration

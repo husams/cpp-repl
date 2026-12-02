@@ -39,7 +39,21 @@ TEST(Grammar, TypeSelectsNamesAndTypedOverloads) {
     ASSERT_TRUE(cmd.symbol);
   }
   EXPECT_FALSE(parse_command("%type").error.empty());
-  EXPECT_FALSE(parse_command("%type x y").error.empty());
+  EXPECT_FALSE(parse_command("%type ''").error.empty());
+  EXPECT_FALSE(parse_command("%type 'int' extra").error.empty());
+}
+
+TEST(Grammar, TypeAcceptsCompleteTypeIds) {
+  for (const std::string type : {"std::conditional_t<true, int, double>",
+                                 "const unsigned long &", "int (*)(int, double)",
+                                 "decltype(std::get<0>(value))", "ns::meta<int>::type"}) {
+    const auto cmd = parse_command("%type " + type + "  ");
+    EXPECT_TRUE(cmd.error.empty()) << cmd.error;
+    ASSERT_TRUE(cmd.symbol);
+    EXPECT_EQ(cmd.symbol->value, type);
+    EXPECT_EQ(cmd.symbol->span.begin, 6u);
+    EXPECT_EQ(cmd.symbol->span.end, 6u + type.size());
+  }
 }
 
 TEST(Grammar, AssemblySelectsNamesAndTypedOverloads) {

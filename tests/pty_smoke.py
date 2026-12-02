@@ -114,6 +114,11 @@ def main():
             ("type_value", b"%type clear_preserved\r", True),
             ("type_function", b"int bang_identity(int x) { return x; }\r", True),
             ("type_signature", b"%type bang_identity\r", True),
+            ("type_headers", b"#include <type_traits>\r", True),
+            ("type_template", b"%type std::conditional_t<true, int, double>\r", True),
+            ("type_nested", b"%type std::remove_reference<int&>::type\r", True),
+            ("type_invalid", b"%type std::enable_if_t<false, int>\r", True),
+            ("type_recovery", b"clear_preserved\r", True),
             ("bang", b"! printf x >> bang-once; printf 'bang out\\n'; printf 'bang err\\n' >&2\r", True),
             ("bang_cancel", b"! printf x > bang-cancelled"),
             ("bang_cancel_key", b"\x03", True),
@@ -137,6 +142,12 @@ def main():
         check("%type prints variable and function types",
               "(int)" in plain(out["type_value"]) and
               "(int) -> int" in plain(out["type_signature"]))
+        check("%type resolves template types with spaces and nested metafunction results",
+              all("(int)" in plain(out[key]) and "error:" not in plain(out[key])
+                  for key in ("type_template", "type_nested")))
+        check("an invalid type query leaves the session usable",
+              "error:" in plain(out["type_invalid"]) and
+              "(int) 42" in plain(out["type_recovery"]))
         with open(os.path.join(shell_cwd, "bang-once"), encoding="utf8") as f:
             check("bang runs once on submission and streams stdout and stderr",
                   f.read() == "x" and "bang out" in plain(out["bang"]) and

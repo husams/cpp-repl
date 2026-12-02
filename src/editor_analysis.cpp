@@ -7,6 +7,7 @@
 #include <map>
 #include <set>
 #include <tuple>
+#include <type_traits>
 
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/ASTContext.h"
@@ -735,6 +736,8 @@ public:
 class SessionImporter : public clang::ASTImporter {
   const std::set<std::string>& pch_headers_;
   clang::ASTReader* pch_reader_;
+  bool import_template_specializations_;
+  std::set<const clang::Decl*> imported_template_sets_;
   std::map<std::pair<const clang::SourceManager*, unsigned>, std::string> canonical_paths_;
   std::set<std::pair<const clang::DeclContext*, clang::DeclarationName>> pending_namespace_lookups_;
   std::set<clang::DeclarationName> imported_global_names_;
@@ -1223,7 +1226,50 @@ protected:
           return existing;
         }
       }
-      return ASTImporter::ImportImpl(decl);
+      auto imported = ASTImporter::ImportImpl(decl);
+      // ASTImporter does not automatically bring a template's other patterns
+      // into the child. Type queries must see partial and explicit
+      // specializations before Sema chooses a pattern for fresh arguments.
+      if (imported && import_template_specializations_ &&
+          llvm::isa<clang::ClassTemplateDecl, clang::VarTemplateDecl>(decl) &&
+          imported_template_sets_.insert(decl->getCanonicalDecl()).second) {
+        const auto import_patterns = [&](auto* templ) -> llvm::Error {
+          using Partial = std::conditional_t<
+              std::is_same_v<std::remove_pointer_t<decltype(templ)>, clang::ClassTemplateDecl>,
+              clang::ClassTemplatePartialSpecializationDecl,
+              clang::VarTemplatePartialSpecializationDecl>;
+          llvm::SmallVector<Partial*, 8> partials;
+          templ->getPartialSpecializations(partials);
+          for (auto* partial : partials) {
+            auto result = Import(partial);
+            if (!result) return result.takeError();
+            if constexpr (std::is_same_v<Partial, clang::VarTemplatePartialSpecializationDecl>) {
+              // Clang's importer can put variable partial specializations
+              // in the ordinary specialization set. Register the pattern too
+              // so Sema can deduce it for new template arguments.
+              auto* pattern = llvm::cast<Partial>(*result);
+              auto* target = pattern->getSpecializedTemplate();
+              void* position = nullptr;
+              if (!target->findPartialSpecialization(pattern->getTemplateArgs().asArray(),
+                                                     pattern->getTemplateParameters(), position))
+                target->AddPartialSpecialization(pattern, position);
+            }
+          }
+          for (auto* specialization : templ->specializations()) {
+            if (specialization->getSpecializationKind() != clang::TSK_ExplicitSpecialization)
+              continue;
+            auto result = Import(specialization);
+            if (!result) return result.takeError();
+          }
+          return llvm::Error::success();
+        };
+        if (auto* templ = llvm::dyn_cast<clang::ClassTemplateDecl>(decl)) {
+          if (auto error = import_patterns(templ)) return error;
+        } else if (auto* templ = llvm::dyn_cast<clang::VarTemplateDecl>(decl)) {
+          if (auto error = import_patterns(templ)) return error;
+        }
+      }
+      return imported;
     }
     auto context = ImportContext(space->getDeclContext());
     if (!context) {
@@ -1296,7 +1342,8 @@ public:
   }
 
   SessionImporter(clang::CompilerInstance& child, clang::CompilerInstance& parent,
-                  const std::set<std::string>& pch_headers)
+                  const std::set<std::string>& pch_headers,
+                  bool import_template_specializations)
       // Seed an empty index, then let imports populate it. Indexing the real TU
       // here would deserialize the entire PCH before the first name lookup.
       // PCH declarations are resolved by find_pch_equivalent above.
@@ -1305,7 +1352,8 @@ public:
                     std::make_shared<clang::ASTImporterSharedState>(
                         *clang::TranslationUnitDecl::Create(child.getASTContext())))
       , pch_headers_(pch_headers)
-      , pch_reader_(child.getASTReader().get()) {}
+      , pch_reader_(child.getASTReader().get())
+      , import_template_specializations_(import_template_specializations) {}
 
   clang::DeclarationName name_in(clang::DeclarationName name, clang::ASTContext& context) const {
     switch (name.getNameKind()) {
@@ -1604,8 +1652,8 @@ public:
                 const std::set<std::string>& pch_headers,
                 const EditorPchCache::MacroSnapshot* macro_snapshot,
                 const EditorPchCache::DeclSnapshot* decl_snapshot, bool enumerate_names,
-                bool& imports_failed)
-      : importer_(child, parent, pch_headers)
+                bool& imports_failed, bool import_template_specializations)
+      : importer_(child, parent, pch_headers, import_template_specializations)
       , decl_snapshot_(decl_snapshot)
       , parent_(parent)
       , child_(child.getASTContext().getTranslationUnitDecl())
@@ -1921,6 +1969,7 @@ class EditorAction : public clang::SyntaxOnlyAction {
   EditorAnalysis& result_;
   std::size_t size_;
   bool collect_tokens_;
+  bool import_template_specializations_;
   bool signatures_only_;
   const std::set<std::string>& pch_headers_;
   const EditorPchCache::MacroSnapshot* macro_snapshot_;
@@ -1931,11 +1980,13 @@ public:
                bool collect_tokens, bool signatures_only,
                const std::set<std::string>& pch_headers,
                const EditorPchCache::MacroSnapshot* macro_snapshot,
-               const EditorPchCache::DeclSnapshot* decl_snapshot)
+               const EditorPchCache::DeclSnapshot* decl_snapshot,
+               bool import_template_specializations = false)
       : parent_(parent)
       , result_(result)
       , size_(size)
       , collect_tokens_(collect_tokens)
+      , import_template_specializations_(import_template_specializations)
       , signatures_only_(signatures_only)
       , pch_headers_(pch_headers)
       , macro_snapshot_(macro_snapshot)
@@ -1962,7 +2013,7 @@ public:
     auto source = llvm::makeIntrusiveRefCnt<SessionSource>(
         child, parent_, pch_headers_, result_.pch_loaded ? macro_snapshot_ : nullptr,
         result_.pch_loaded ? decl_snapshot_ : nullptr, !signatures_only_,
-        result_.imports_failed);
+        result_.imports_failed, import_template_specializations_);
     if (collect_tokens_) {
       child.getPreprocessor().addPPCallbacks(std::make_unique<MacroExpansionColors>(
           child.getSourceManager(), child.getLangOpts(), result_, size_));
@@ -2125,7 +2176,90 @@ public:
   }
 };
 
+class TypeQueryConsumer : public clang::ASTConsumer {
+  std::optional<std::string>& result_;
+
+public:
+  explicit TypeQueryConsumer(std::optional<std::string>& result) : result_(result) {}
+
+  void HandleTranslationUnit(clang::ASTContext& context) override {
+    if (context.getDiagnostics().hasErrorOccurred()) return;
+    for (auto* decl : context.getTranslationUnitDecl()->noload_decls()) {
+      const auto* alias = llvm::dyn_cast<clang::TypeAliasDecl>(decl);
+      if (!alias || alias->isInvalidDecl() ||
+          alias->getName() != "__cpp_repl_type_query" ||
+          !context.getSourceManager().isWrittenInMainFile(alias->getLocation()))
+        continue;
+      auto policy = context.getPrintingPolicy();
+      policy.SuppressTagKeyword = true;
+      result_ = unversioned_name(
+          alias->getUnderlyingType().getCanonicalType().getAsString(policy));
+    }
+  }
+};
+
+class TypeQueryAction : public EditorAction {
+  std::optional<std::string>& result_;
+
+public:
+  TypeQueryAction(clang::CompilerInstance& session, EditorAnalysis& analysis,
+                  const std::set<std::string>& headers,
+                  std::optional<std::string>& result)
+      : EditorAction(session, analysis, 0, false, false, headers, nullptr, nullptr, true),
+        result_(result) {}
+
+  std::unique_ptr<clang::ASTConsumer> CreateASTConsumer(clang::CompilerInstance&,
+                                                       llvm::StringRef) override {
+    return std::make_unique<TypeQueryConsumer>(result_);
+  }
+};
+
 } // namespace
+
+std::optional<std::string> resolve_type_query(
+    std::unique_ptr<clang::CompilerInstance> compiler,
+    clang::CompilerInstance& session, const std::string& type, std::string& error) {
+  error.clear();
+  // A query is a single type-id, not a sequence of declarations or directives.
+  const auto lexed = lex_cpp(type);
+  for (const auto& token : lexed.tokens) {
+    if (token.kind == TokenKind::Preprocessor ||
+        (type[token.begin] == ';' && token.kind != TokenKind::String &&
+         token.kind != TokenKind::Char && token.kind != TokenKind::Comment)) {
+      error = "expected a single C++ type";
+      return std::nullopt;
+    }
+  }
+  EditorAnalysis diagnostics_result;
+  DiagnosticClientScope diagnostics(session.getDiagnostics(),
+      std::make_unique<clang::IgnoringDiagConsumer>(), true);
+  compiler->getDiagnostics().setClient(new EditorDiagnostics(diagnostics_result, type.size()), true);
+  const std::string filename = "input_line_[Type]";
+  auto buffer = llvm::MemoryBuffer::getMemBufferCopy(
+      "using __cpp_repl_type_query = " + type + "\n;", filename);
+  compiler->getPreprocessorOpts().addRemappedFile(filename, buffer.release());
+  compiler->getFrontendOpts().Inputs = {clang::FrontendInputFile(filename, clang::Language::CXX)};
+  compiler->getInvocation().getLangOpts().SpellChecking = false;
+  const std::set<std::string> headers;
+  std::optional<std::string> result;
+  auto action = std::make_unique<TypeQueryAction>(session, diagnostics_result, headers, result);
+  llvm::CrashRecoveryContext::Enable();
+  llvm::CrashRecoveryContext recovery;
+  const bool completed = recovery.RunSafely([&] { compiler->ExecuteAction(*action); });
+  llvm::CrashRecoveryContext::Disable();
+  if (!completed) {
+    (void)action.release();
+    (void)compiler.release();
+    error = "Clang failed while resolving the type";
+    return std::nullopt;
+  }
+  if (!diagnostics_result.pch_error.empty()) {
+    error = diagnostics_result.pch_error;
+    return std::nullopt;
+  }
+  if (!result) error = "expected a C++ type";
+  return result;
+}
 
 EditorCancelScope::EditorCancelScope(const std::atomic<bool>& flag)
     : previous_(cancel_flag) {

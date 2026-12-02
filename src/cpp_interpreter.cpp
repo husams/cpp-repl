@@ -1954,7 +1954,15 @@ std::optional<std::string> CppInterpreter::symbol_type(const std::string& name,
     if (!symbol.type_summary.empty()) output += symbol.type_summary + '\n';
   }
   if (output.empty()) {
-    error = "no typed symbol named '" + name + "'";
+    auto compiler = make_compiler(args_, false);
+    if (!compiler) {
+      error = llvm::toString(compiler.takeError());
+      return std::nullopt;
+    }
+    const auto type = resolve_type_query(std::move(*compiler),
+                                        *interp_->getCompilerInstance(), name, error);
+    if (type) return "(" + *type + ")\n";
+    error = "cannot resolve type '" + name + "': " + error;
     return std::nullopt;
   }
   return output;
