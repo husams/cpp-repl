@@ -116,7 +116,7 @@ endif()
 target_sources(cpp_interp PRIVATE ${REPLXX_NATIVE_SOURCE} src/assembly.cpp src/ir_inspection.cpp src/editor_ui.cpp src/editor_input.cpp src/editor_call.cpp
   src/definition_shadowing.cpp src/source_reload.cpp src/interpreter_symbols.cpp src/definition_generation.cpp
   src/value_format.cpp src/value_capture.cpp)
-target_sources(cpp_interp PRIVATE src/execution_guard.cpp src/isolated_run.cpp)
+target_sources(cpp_interp PRIVATE src/execution_guard.cpp src/open_block_guard.cpp src/isolated_run.cpp)
 # Large-session performance helpers.
 target_sources(cpp_interp PRIVATE src/hook_symbol_index.cpp src/native_symbol_cache.cpp
   src/keyword_table.cpp src/file_stamp.cpp src/pch_cache_limits.cpp)
@@ -365,7 +365,7 @@ if(REPLXX_EXAMPLE_BUILD_TESTS)
   add_executable(defects_test tests/defects_test.cpp)
   target_link_libraries(defects_test PRIVATE cpp_interp GTest::gtest_main)
   target_compile_options(defects_test PRIVATE -Wall -Wextra -Wpedantic)
-  gtest_discover_tests(defects_test DISCOVERY_TIMEOUT 30)
+  gtest_discover_tests(defects_test DISCOVERY_TIMEOUT 30 PROPERTIES TIMEOUT 120)
   add_executable(session_state_test tests/session_state_test.cpp tests/help_test.cpp)
   target_link_libraries(session_state_test PRIVATE example_core GTest::gtest_main)
   target_compile_options(session_state_test PRIVATE -Wall -Wextra -Wpedantic)
@@ -384,6 +384,10 @@ if(REPLXX_EXAMPLE_BUILD_TESTS)
     add_test(NAME closed_output_pipe
              COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/closed_output_pipe.py
                      $<TARGET_FILE:cpp-repl>)
+    add_test(NAME piped_input
+             COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/piped_input.py
+                     $<TARGET_FILE:cpp-repl>)
+    set_tests_properties(piped_input PROPERTIES TIMEOUT 300)
     add_test(NAME repl_options_pty
              COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/repl_options_pty.py
                      $<TARGET_FILE:cpp-repl>)

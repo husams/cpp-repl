@@ -575,7 +575,7 @@ A leading `!` selects the shell; parenthesize a C++ negation, such as `(!x)`.
 - `%restore [signature [in <caller signature>]]` - remove the selected function or method's mock and
   both hooks together, restoring calls to its original body. Without a signature,
   remove all mocks and hooks in the session.
-- `%try <C++ code>` - run one line of C++ in a forked child so a crash or its side effects never
+- `%try <C++ code>` - run C++ in a forked child so a crash or its side effects never
   reach the session; see [Faults in executed code](#faults-in-executed-code).
 - `%hooks` - list all active mocks and hooks with their kind (`%mock`, `%pre`
   or `%post`), registered signature and full original C++ body in `cpp\`...\``
@@ -866,7 +866,7 @@ members   := ("%methods" | "%fields") name [ "access" access ]
 access    := "public" | "private" | "protected" | "all"
 hook      := ("%mock" | "%pre" | "%post") signature [ "in" signature ] "cpp`" body "`"
 restore   := "%restore" [ signature [ "in" signature ] ]
-try       := "%try" cpp-code                   single physical line
+try       := "%try" cpp-code                   continues while a block is open
 hooks     := "%hooks"
 info      := "%info" symbol
 syminfo   := "%syminfo" symbol
@@ -1439,12 +1439,19 @@ turns off Clang's colored diagnostics. An explicit `%set theme = dark` overrides
 `NO_COLOR`. Put the `%set` in a startup `.repl` file to keep a preference; nothing
 is persisted.
 
-Non-interactive smoke test (ordinary C++ is read line by line; hook blocks
-can span multiple lines):
+Non-interactive smoke test (input is read line by line; hook blocks can span
+multiple lines):
 
 ```sh
 printf 'int n = 6;\nn * 7\n%%quit\n' | ./build/cpp-repl
 ```
+
+Incomplete C++ continues on the next line in piped input, as in scripts. C++ still
+unfinished at the end of the pipe, or in a `--json` `-e` input, is not run
+(`error: incomplete C++ input`). Anything else that ends inside an open `{`,
+for example through a macro, is rejected with Clang's `expected '}'`. A macro call
+left open at the end of an input (`#define OPEN M(`, then `OPEN`) is not detected
+unless a brace is open or an error was reported; the preprocessor then loops.
 
 ### Faults in executed code
 
@@ -1475,7 +1482,8 @@ message says the session state may be inconsistent.
 - `return` inside a top-level `{ }`, `if`, `for`, `while`, `switch`, `do` or `try`
   is refused: the interpreter ignores it, so `for (;;) { return; }` would never
   end. `return` inside a lambda, function or class body is fine.
-- `%try <C++ code>` runs one line of C++ in a forked child. A crash, an endless loop
+- `%try <C++ code>` runs C++ in a forked child (it continues on the next line while a
+  block is open). A crash, an endless loop
   (Ctrl+C or a 60 second limit stops it) and every change the code makes stay in the
   child; the result prints as usual. Use it for code you expect to be dangerous.
 - Invalid inline assembly is reported as an error and the input is dropped.
@@ -1503,6 +1511,8 @@ can also select it automatically.
 - `src/main.cpp` - creates the interpreter, input loop, history, Ctrl+C/D
 - `src/execution_guard.cpp` - signal, exception and LLVM fatal-error guard around
   parsing and execution, exit interception, session shutdown
+- `src/open_block_guard.cpp` - rejects an input that ends inside an open `{`: counts
+  the brace tokens the parser receives and ends such an input with eof
 - `src/input_preparation.cpp` - trailing-statement completion, `return` and
   nesting-depth checks applied before parsing
 - `src/cpp_interpreter.cpp` - `clang::Interpreter` wrapper: platform flags

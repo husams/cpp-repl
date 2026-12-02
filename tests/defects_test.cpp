@@ -226,5 +226,150 @@ TEST(Defects, FailedSourceRetrySeesHeaderIncludedByRelativePath) {
   EXPECT_EQ(cpp->evaluate("use()"), "(int) 2\n");
 }
 
+// An input that ends inside an open `{` made Clang's parser report "expected
+// expression" for ever; the open-block guard ends it with eof instead. The
+// timeout of the discovered test (CMakeLists.txt) fails a regression here.
+bool execute_captured(CppInterpreter& cpp, const std::string& code, std::string& diagnostics) {
+  ::testing::internal::CaptureStderr();
+  const bool accepted = cpp.execute(code);
+  diagnostics = ::testing::internal::GetCapturedStderr();
+  return accepted;
+}
+
+// A parser left holding eof accepts every later input and does nothing, so
+// "execute returned true" proves nothing: read a value back.
+void expect_session_alive(CppInterpreter& cpp, unsigned& index) {
+  const std::string name = "alive_" + std::to_string(index);
+  ASSERT_TRUE(cpp.execute("int " + name + " = " + std::to_string(index) + ";"));
+  EXPECT_EQ(cpp.evaluate(name + " + 1"), "(int) " + std::to_string(index + 1) + "\n");
+  ++index;
+}
+
+TEST(Defects, InputEndingInsideABlockIsRejectedInsteadOfHanging) {
+  std::string error;
+  auto cpp = create(error);
+  ASSERT_NE(cpp, nullptr) << error;
+  unsigned index = 10;
+  for (const char* code : {"void f() {", "namespace n {", "struct S {", "enum E {",
+                           "extern \"C\" {", "void g() { if (true) { for (;;) {",
+                           "auto l = [] {", "int a[] = {1,",
+                           // Something else is unfinished inside the block.
+                           "void f() { g(", "void f() { g( }",
+                           // The parser backtracks at the end of these inputs;
+                           // its token cache must not replay the end token.
+                           "void f() { int (", "struct S { int x; }; void f() { S (",
+                           "struct T { void m() { T (", "void f() { x < y > (",
+                           // A stray `}` balances the braces, and the input
+                           // ends during a tentative parse, before any error.
+                           "void f() { int (*fp)( }"}) {
+    SCOPED_TRACE(code);
+    std::string diagnostics;
+    EXPECT_FALSE(execute_captured(*cpp, code, diagnostics));
+    EXPECT_NE(diagnostics.find("expected '}'"), std::string::npos) << diagnostics;
+    expect_session_alive(*cpp, index);
+  }
+}
+
+TEST(Defects, ErrorsInsideBalancedInputsDoNotDisturbTheSession) {
+  std::string error;
+  auto cpp = create(error);
+  ASSERT_NE(cpp, nullptr) << error;
+  unsigned index = 10;
+  std::string diagnostics;
+  EXPECT_FALSE(execute_captured(*cpp, "void f() { undeclared_name(); }", diagnostics));
+  EXPECT_NE(diagnostics.find("undeclared_name"), std::string::npos) << diagnostics;
+  expect_session_alive(*cpp, index);
+  // A mistyped top-level expression is not inside a block: no extra complaint.
+  EXPECT_FALSE(execute_captured(*cpp, "undeclared_fn(1)", diagnostics));
+  EXPECT_NE(diagnostics.find("undeclared_fn"), std::string::npos) << diagnostics;
+  EXPECT_EQ(diagnostics.find("expected ';'"), std::string::npos) << diagnostics;
+  EXPECT_EQ(diagnostics.find("expected '}'"), std::string::npos) << diagnostics;
+  expect_session_alive(*cpp, index);
+}
+
+TEST(Defects, BraceLessBodiesAreNotBlocksAndValidBracesStillWork) {
+  std::string error;
+  auto cpp = create(error);
+  ASSERT_NE(cpp, nullptr) << error;
+  unsigned index = 10;
+  std::string diagnostics;
+  for (const char* code : {"if (true) undeclared_fn(1)",
+                           "for (int i = 0; i < 2; ++i) undeclared_fn(i)"}) {
+    SCOPED_TRACE(code);
+    EXPECT_FALSE(execute_captured(*cpp, code, diagnostics));
+    EXPECT_NE(diagnostics.find("undeclared_fn"), std::string::npos) << diagnostics;
+    EXPECT_EQ(diagnostics.find("expected ';'"), std::string::npos) << diagnostics;
+    EXPECT_EQ(diagnostics.find("expected '}'"), std::string::npos) << diagnostics;
+    expect_session_alive(*cpp, index);
+  }
+  // A valid input that ends in a brace still prints its value.
+  EXPECT_EQ(cpp->evaluate("[]{ return 1; }()"), "(int) 1\n");
+  ASSERT_TRUE(cpp->execute("struct P { int a; int b; };"));
+  EXPECT_EQ(cpp->evaluate("P{4, 5}.b"), "(int) 5\n");
+}
+
+TEST(Defects, ManyErrorsAfterTheInputEndedStillReachTheGuard) {
+  // Clang drops errors past its limit; the guard must still see the ones that
+  // come after the input ended.
+  std::string code = "void f() { int (*fp)(";
+  for (unsigned i = 1; i <= 25; ++i)
+    code += std::string(i == 1 ? "" : ", ") + "A" + std::to_string(i) + " a" + std::to_string(i);
+  code += " }";
+  std::string error;
+  auto cpp = create(error);
+  ASSERT_NE(cpp, nullptr) << error;
+  unsigned index = 10;
+  std::string diagnostics;
+  EXPECT_FALSE(execute_captured(*cpp, code, diagnostics));
+  expect_session_alive(*cpp, index);
+}
+
+TEST(Defects, OpenBlockGuardCountsBracesTheParserReceives) {
+  std::string error;
+  auto cpp = create(error);
+  ASSERT_NE(cpp, nullptr) << error;
+  std::string diagnostics;
+  // A macro that opens a block: the input is unfinished only once expanded.
+  ASSERT_TRUE(cpp->execute("#define OPEN_NS namespace n {\n"));
+  EXPECT_FALSE(execute_captured(*cpp, "OPEN_NS", diagnostics));
+  EXPECT_NE(diagnostics.find("expected '}'"), std::string::npos) << diagnostics;
+  ASSERT_TRUE(cpp->execute("OPEN_NS int in_n = 1; }"));
+  EXPECT_EQ(cpp->evaluate("n::in_n"), "(int) 1\n");
+
+  // Braces that balance only after preprocessing are accepted: the other
+  // #if alternative is never seen by the parser.
+  EXPECT_TRUE(execute_captured(
+      *cpp, "#if 1\nint alt() {\n#else\nint alt(int) {\n#endif\n  return 1; }", diagnostics))
+      << diagnostics;
+  EXPECT_EQ(cpp->evaluate("alt()"), "(int) 1\n");
+  ASSERT_TRUE(cpp->execute("#define END_BLOCK }\n"));
+  EXPECT_TRUE(execute_captured(*cpp, "namespace m { int v = 2; END_BLOCK", diagnostics))
+      << diagnostics;
+  EXPECT_EQ(cpp->evaluate("m::v"), "(int) 2\n");
+  EXPECT_EQ(cpp->evaluate("1 + 1"), "(int) 2\n");
+}
+
+TEST(Defects, AddingAFileThatEndsInsideABlockFailsAndKeepsTheSession) {
+  TemporaryProject project;
+  const auto unclosed = project.write("open.cpp", "namespace n {\n");
+  const auto balanced = project.write("balanced.cpp",
+                                      "#define CLOSE_Q }\nnamespace q { int qv = 7; CLOSE_Q\n");
+  CurrentDirectory directory(project.root());
+  std::string error;
+  auto cpp = create(error);
+  ASSERT_NE(cpp, nullptr) << error;
+  ::testing::internal::CaptureStderr();
+  const auto failed = cpp->add_source(unclosed.string());
+  const auto diagnostics = ::testing::internal::GetCapturedStderr();
+  EXPECT_FALSE(failed.ok);
+  EXPECT_TRUE(cpp->sources().empty());
+  const std::string reported = diagnostics + failed.message;
+  EXPECT_NE(reported.find("expected '}'"), std::string::npos) << reported;
+  EXPECT_EQ(cpp->evaluate("40 + 2"), "(int) 42\n");
+  const auto loaded = cpp->add_source(balanced.string());
+  EXPECT_TRUE(loaded.ok) << loaded.message;
+  EXPECT_EQ(cpp->evaluate("q::qv"), "(int) 7\n");
+}
+
 }  // namespace
 }  // namespace example

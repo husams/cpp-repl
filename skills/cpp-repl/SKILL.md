@@ -33,9 +33,12 @@ not stock `clang-repl`, CTK, or a general-purpose C++ MCP server.
   behavior probe or compare the intended build with the installed executable.
 
 Run a small reproduction with a **quoted** shell heredoc so the shell cannot
-execute the REPL's backticks. Ordinary piped C++ must fit one physical line per
-input; `%mock`/`%pre`/`%post`/`%define` blocks can span lines. Use `%add` for
-multiline C++ files or a terminal session for interactive editing/completion.
+execute the REPL's backticks. Piped C++ continues on the next line while a
+`{`, `(` or `[` is open, as in scripts, and `%mock`/`%pre`/`%post`/`%define`
+blocks can span lines; C++ still unfinished at the end of the pipe is not run
+(`error: incomplete C++ input`). An older installed binary runs one physical line per
+input and hangs on an unclosed `{`, so give it one-line C++ or use `%add` for
+multiline files. Use a terminal session for interactive editing/completion.
 
 ```sh
 cpp-repl <<'REPL'

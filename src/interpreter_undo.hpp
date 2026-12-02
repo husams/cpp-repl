@@ -4,6 +4,7 @@
 
 #include "diagnostic_scope.hpp"
 #include "execution_guard.hpp"
+#include "open_block_guard.hpp"
 
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/DeclCXX.h"
@@ -138,6 +139,8 @@ class ParseDiagnostics : public clang::ForwardingDiagnosticConsumer {
   void HandleDiagnostic(clang::DiagnosticsEngine::Level level,
                         const clang::Diagnostic& diagnostic) override {
     clang::ForwardingDiagnosticConsumer::HandleDiagnostic(level, diagnostic);
+    if (level >= clang::DiagnosticsEngine::Error)
+      OpenBlockGuard::error_reported(sema_.getPreprocessor());
     if (level < clang::DiagnosticsEngine::Error ||
         context_.getTranslationUnitDecl() == previous_unit_)
       return;
