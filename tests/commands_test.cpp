@@ -418,6 +418,20 @@ TEST(WantsMoreInput, CommandsNeverContinue) {
   EXPECT_FALSE(wants_more_input("int main() { return 0; }"));
 }
 
+TEST(WantsMoreInput, TryContinuesLikeTimeWhileCppIsOpen) {
+  for (const char* name : {"%try ", "%time "}) {
+    const std::string open = std::string(name) + "for (;;) {";
+    EXPECT_TRUE(parse_command(open).incomplete) << open;
+    EXPECT_TRUE(wants_more_input(open)) << open;
+    const std::string closed = std::string(name) + "f(1)";
+    EXPECT_FALSE(parse_command(closed).incomplete) << closed;
+    EXPECT_FALSE(wants_more_input(closed)) << closed;
+  }
+  const auto joined = parse_command("%try for (;;) {\n}");
+  EXPECT_TRUE(joined.error.empty()) << joined.error;
+  EXPECT_FALSE(joined.incomplete);
+}
+
 TEST(Grammar, ShellSubstitutionsAreDeferredAndContinueAcrossLines) {
   const std::string text = "%lib ``printf 'z\\n'\n``";
   const auto cmd = parse_command(text);

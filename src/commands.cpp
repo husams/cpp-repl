@@ -942,6 +942,7 @@ ParsedCommand parse_command(std::string_view text, bool allow_shell) {
     case CommandKind::Try:
       cmd.code = Operand{std::string(text.substr(cmd.arg_begin)), {cmd.arg_begin, text.size()}};
       if (cmd.code->value.empty()) set_error(cmd, "missing C++ code", {text.size(), text.size()});
+      cmd.incomplete = is_incomplete(cmd.code->value);
       break;
     case CommandKind::Hooks:
     case CommandKind::CommitDefines:

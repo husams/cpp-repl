@@ -271,6 +271,8 @@ int main(int argc, char** argv) {
   };
 
   std::string pending;
+  unsigned physical_lines = 0;  // lines read in a piped run
+  unsigned pending_line = 0;    // where `pending` began
   int internal_errors = 0;
 
   // One pass of the input loop; sets `stop` when the session should end.
@@ -296,17 +298,37 @@ int main(int argc, char** argv) {
         return;
       }
       // Ctrl+D on an empty line, or end of piped input.
-      if (!pending.empty()) example::execute(libs, *cpp, pending);
+      if (!pending.empty()) {
+        // Only C++ can be unfinished here, and an unclosed `(` of a macro call
+        // would hang the preprocessor, so it is not run.
+        if (example::is_command_line(pending))
+          example::execute(libs, *cpp, pending);
+        else {
+          // The input may have swallowed many lines: say where it began.
+          std::string first = pending.substr(0, pending.find('\n'));
+          if (first.size() > 60) {
+            // Do not cut a UTF-8 sequence in half.
+            std::size_t cut = 60;
+            while (cut > 0 && (static_cast<unsigned char>(first[cut]) & 0xC0) == 0x80) --cut;
+            first.resize(cut);
+          }
+          std::cerr << "error: incomplete C++ input starting at line " << pending_line << ": "
+                    << first << "; input was not run\n";
+        }
+      }
       std::cout << '\n';
       stop = true;
       return;
     }
 
+    ++physical_lines;
     std::string input(raw);
     // replxx reads pipes one physical line at a time. Accumulate open command
-    // blocks there too, using the same delimiter rules as interactive Enter.
+    // blocks and incomplete C++ there too, using the same delimiter rules as
+    // interactive Enter and as %source scripts.
     if (!pending.empty()) input = pending + '\n' + input;
-    if (!terminal && example::wants_more_input(input) && example::is_command_line(input)) {
+    if (!terminal && example::wants_more_input(input)) {
+      if (pending.empty()) pending_line = physical_lines;
       pending = std::move(input);
       return;
     }

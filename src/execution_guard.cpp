@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "open_block_guard.hpp"
 #include "clang/Interpreter/Interpreter.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/IR/DiagnosticHandler.h"
@@ -402,10 +403,17 @@ llvm::Error guarded_execute(clang::Interpreter& interpreter, clang::PartialTrans
 llvm::Expected<clang::PartialTranslationUnit&> guarded_parse(clang::Interpreter& interpreter,
                                                              llvm::StringRef code) {
   std::optional<llvm::Expected<clang::PartialTranslationUnit&>> result;
+  // Outside run_guarded: a fault abandons the frames below it without running
+  // their destructors, and the watcher must still be removed.
+  OpenBlockGuard open_blocks(interpreter);
   const GuardOutcome outcome =
       run_guarded(GuardScope::Compile, [&] { result.emplace(interpreter.Parse(code)); });
-  if (!outcome.faulted()) return std::move(*result);
-  return fault_error(outcome);
+  if (outcome.faulted()) {
+    open_blocks.repair_after_fault();
+    return fault_error(outcome);
+  }
+  open_blocks.finish();
+  return std::move(*result);
 }
 
 bool session_degraded() { return g_degraded.load(); }

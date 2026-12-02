@@ -13,6 +13,7 @@
 
 #include "commands.hpp"
 #include "cpp_interpreter.hpp"
+#include "cpp_lexer.hpp"
 #include "library_manager.hpp"
 #include "session_control.hpp"
 #include "startup_files.hpp"
@@ -160,6 +161,15 @@ std::string json_escape(const std::string& text) {
   return out;
 }
 
+// Whether an input must not reach the parser. wants_more_input is wider: it
+// also asks for more after a trailing operator, which `-e '&S::operator+'`
+// legitimately ends in. Only what can hang or is certainly unfinished counts.
+static bool is_unfinished(const std::string& input) {
+  if (is_command_line(input)) return parse_command(input).incomplete;
+  const LexResult lexed = lex_cpp(input);
+  return lexed.unterminated || !lexed.open_brackets.empty();
+}
+
 std::vector<std::string> split_inputs(std::istream& stream, bool& incomplete_tail) {
   std::vector<std::string> inputs;
   std::string line;
@@ -207,11 +217,13 @@ int run_json_batch(LibraryManager& libs, CppInterpreter& cpp, const std::vector<
   for (const std::string& input : inputs) {
     ++index;
     bool ok = true;
-    if (incomplete_tail && index == inputs.size()) {
+    // Inputs from -e arrive unsplit, and an unfinished one must not reach the
+    // parser: an unclosed `(` of a macro call hangs the preprocessor itself.
+    if ((incomplete_tail && index == inputs.size()) || is_unfinished(input)) {
       write_all(result_fd, "{\"index\":" + std::to_string(index) + ",\"input\":\"" + json_escape(input) +
                                "\",\"ok\":false,\"stdout\":\"\",\"stderr\":\"error: incomplete input\\n\",\"ms\":0.00}\n");
       all_ok = false;
-      break;
+      continue;
     }
     write_all(result_fd, run_one(libs, cpp, input, index, ok));
     all_ok = all_ok && ok;
