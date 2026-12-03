@@ -246,6 +246,11 @@ struct FunctionHooks::Impl {
     std::array<Body, 3> bodies;
     std::string entry;
     std::shared_ptr<NativeCallPatch> native = nullptr;
+    // The function `original` is the body of, when it has no external linkage:
+    // two source files can each define such a function under one symbol.
+    const clang::Decl* owner = nullptr;
+    // The target of the function that had this symbol before.
+    std::shared_ptr<Target> displaced = nullptr;
   };
   clang::Interpreter& interp;
   llvm::orc::LLJIT& jit;
@@ -788,12 +793,28 @@ HookInstrumentation FunctionHooks::instrument(clang::PartialTranslationUnit& inp
         call->setAttributes(call->getAttributes().removeFnAttributes(module.getContext()));
       }
     const auto linkage = function->getLinkage();
-    const auto existing = impl_->targets.find(name);
+    auto existing = impl_->targets.find(name);
+    // A symbol without external linkage names the function of one source file.
+    // When another file's function has it now, this body is not the earlier
+    // one emitted again, and must not be replaced by a call to it.
+    const clang::Decl* owner =
+        function->hasLocalLinkage() ? session_function(name)->getCanonicalDecl() : nullptr;
+    std::shared_ptr<Impl::Target> displaced;
+    if (existing != impl_->targets.end() && owner && existing->second.owner &&
+        existing->second.owner != owner) {
+      displaced = std::make_shared<Impl::Target>(std::move(existing->second));
+      impl_->targets.erase(existing);
+      existing = impl_->targets.end();
+    }
     const bool is_new = existing == impl_->targets.end();
     const std::string id = std::to_string(++impl_->next_id);
     Impl::Target target =
         is_new ? Impl::Target{"__cpp_repl_slot_" + id, "__cpp_repl_original_" + id, {}, ""}
                : existing->second;
+    if (is_new) {
+      target.owner = owner;
+      target.displaced = std::move(displaced);
+    }
     llvm::Function* original;
     if (is_new) {
       llvm::ValueToValueMapTy values;
@@ -821,7 +842,13 @@ HookInstrumentation FunctionHooks::instrument(clang::PartialTranslationUnit& inp
 }
 
 void FunctionHooks::discard(const HookInstrumentation& added) {
-  for (const auto& name : added.functions) impl_->targets.erase(name);
+  for (const auto& name : added.functions) {
+    const auto found = impl_->targets.find(name);
+    if (found == impl_->targets.end()) continue;
+    auto displaced = std::move(found->second.displaced);
+    impl_->targets.erase(found);
+    if (displaced) impl_->targets.emplace(name, std::move(*displaced));
+  }
   for (const auto& key : added.calls) impl_->calls.erase(key);
 }
 

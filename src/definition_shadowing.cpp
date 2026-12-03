@@ -18,6 +18,7 @@
 #include "clang/Sema/Lookup.h"
 #include "clang/Sema/Scope.h"
 #include "clang/Sema/Sema.h"
+#include "internal_variables.hpp"
 #include "interpreter_undo.hpp"
 #include "value_format.hpp"
 
@@ -221,6 +222,11 @@ class ShadowConsumer : public clang::ASTConsumer {
   std::vector<Hidden> hidden_;
   // Block add: names hidden between the files of one batch.
   std::vector<Hidden> file_local_;
+  // Block add: the file-local names of committed batches. The prompt sees
+  // them; while a source file is parsed they are in `suspended_`, hidden.
+  std::vector<Hidden> exposed_;
+  std::vector<Hidden> suspended_;
+  bool suspended_file_locals_ = false;
   std::set<std::string> version_files_;
   bool capture_semicolon_expressions_ = false;
   bool preserve_identity_ = false;
@@ -257,6 +263,22 @@ class ShadowConsumer : public clang::ASTConsumer {
     }
   }
 
+  void show(const Hidden &entry) {
+    entry.context->makeDeclVisibleInContext(entry.declaration);
+    if (entry.on_scope_chain) {
+      auto &sema = compiler_.getSema();
+      sema.IdResolver.AddDecl(entry.declaration);
+      if (sema.TUScope)
+        sema.TUScope->AddDecl(entry.declaration);
+    }
+  }
+
+  // What a file brings in from elsewhere, as opposed to what it declares.
+  static bool imports_names(const clang::NamedDecl *declaration) {
+    return llvm::isa<clang::UsingDirectiveDecl, clang::UsingDecl,
+                     clang::UsingShadowDecl, clang::NamespaceAliasDecl>(declaration);
+  }
+
   // Block add: hide what `file` declared at namespace scope without external
   // linkage (statics, anonymous-namespace members, file-scope typedefs,
   // using-directives), so the next file may declare the same names.
@@ -275,9 +297,7 @@ class ShadowConsumer : public clang::ASTConsumer {
           !named->getDeclContext()->isFileContext() ||
           named->getLexicalDeclContext() != named->getDeclContext())
         continue;
-      const bool directive = llvm::isa<clang::UsingDirectiveDecl, clang::UsingDecl,
-                                       clang::UsingShadowDecl, clang::NamespaceAliasDecl>(named);
-      if (!directive) {
+      if (!imports_names(named)) {
         if (named->isExternallyVisible() || named->isImplicit())
           continue;
         if (auto *function = llvm::dyn_cast<clang::FunctionDecl>(named))
@@ -445,24 +465,54 @@ public:
   void hide_file_locals(clang::TranslationUnitDecl &unit, const std::string &file) {
     hide_file_local(unit, file);
   }
-  // After a batch commits the names stay hidden for good: they belong to their
-  // file, and a reload of another file must not see them. Only the bookkeeping
-  // is released. Before a batch is undone they are made visible again, because
-  // Clang's cleanup of the undone inputs expects every declaration to be where
-  // it put it (removing a hidden using-directive crashes it).
-  void release_file_locals(bool restore) {
-    if (restore) {
-      auto &sema = compiler_.getSema();
-      for (auto entry = file_local_.rbegin(); entry != file_local_.rend(); ++entry) {
-        entry->context->makeDeclVisibleInContext(entry->declaration);
-        if (entry->on_scope_chain) {
-          sema.IdResolver.AddDecl(entry->declaration);
-          if (sema.TUScope)
-            sema.TUScope->AddDecl(entry->declaration);
-        }
-      }
+  // Before a batch is undone its names are made visible again, because Clang's
+  // cleanup of the undone inputs expects every declaration to be where it put
+  // it (removing a hidden using-directive crashes it).
+  void restore_file_locals() {
+    for (auto entry = file_local_.rbegin(); entry != file_local_.rend(); ++entry)
+      show(*entry);
+    file_local_.clear();
+  }
+  // After a batch commits, the prompt may use what its files declared. What a
+  // file imported (`using namespace`, using-declarations, namespace aliases)
+  // stays hidden for good: it would change what every later input means.
+  void expose_file_locals() {
+    for (const Hidden &entry : file_local_) {
+      if (imports_names(entry.declaration))
+        continue;
+      show(entry);
+      exposed_.push_back(entry);
     }
     file_local_.clear();
+  }
+  // A source file must not see the file-local names of the other files: it may
+  // declare the same ones. A name that is no longer visible (the prompt has
+  // declared a type of that name since, say) is dropped here.
+  void suspend_file_locals() {
+    if (suspended_file_locals_)
+      return;
+    suspended_file_locals_ = true;
+    for (const Hidden &entry : exposed_)
+      hide(entry.context, entry.declaration, &suspended_);
+    exposed_.clear();
+  }
+  void resume_file_locals() {
+    if (!suspended_file_locals_)
+      return;
+    suspended_file_locals_ = false;
+    for (const Hidden &entry : suspended_)
+      show(entry);
+    exposed_.insert(exposed_.end(), suspended_.begin(), suspended_.end());
+    suspended_.clear();
+  }
+  // `file` was reloaded: the names of its earlier text are gone for good.
+  void forget_file_locals(const std::string &file) {
+    auto &manager = compiler_.getSourceManager();
+    const auto from_file = [&](const Hidden &entry) {
+      return manager.getFilename(manager.getExpansionLoc(entry.declaration->getLocation())) ==
+             file;
+    };
+    llvm::erase_if(suspended_, from_file);
   }
   void version_files(const std::vector<std::string> &files) {
     version_files_ = {files.begin(), files.end()};
@@ -677,6 +727,7 @@ bool is_current_definition(const clang::NamedDecl &declaration) {
 DefinitionTransaction::DefinitionTransaction(clang::CompilerInstance &compiler)
     : compiler_(compiler) {}
 DefinitionTransaction::~DefinitionTransaction() {
+  if (committed_) commit_internal_variables(compiler_);
   std::lock_guard<std::mutex> lock(consumers_mutex);
   if (auto found = consumers.find(&compiler_); found != consumers.end())
     found->second->finish(committed_);
@@ -710,10 +761,30 @@ void hide_file_local_names(clang::CompilerInstance &compiler, clang::Translation
   if (auto found = consumers.find(&compiler); found != consumers.end())
     found->second->hide_file_locals(unit, file);
 }
-void release_file_local_names(clang::CompilerInstance &compiler, bool restore) {
+void restore_file_local_names(clang::CompilerInstance &compiler) {
   std::lock_guard<std::mutex> lock(consumers_mutex);
   if (auto found = consumers.find(&compiler); found != consumers.end())
-    found->second->release_file_locals(restore);
+    found->second->restore_file_locals();
+}
+void expose_file_local_names(clang::CompilerInstance &compiler) {
+  std::lock_guard<std::mutex> lock(consumers_mutex);
+  if (auto found = consumers.find(&compiler); found != consumers.end())
+    found->second->expose_file_locals();
+}
+void suspend_file_local_names(clang::CompilerInstance &compiler) {
+  std::lock_guard<std::mutex> lock(consumers_mutex);
+  if (auto found = consumers.find(&compiler); found != consumers.end())
+    found->second->suspend_file_locals();
+}
+void resume_file_local_names(clang::CompilerInstance &compiler) {
+  std::lock_guard<std::mutex> lock(consumers_mutex);
+  if (auto found = consumers.find(&compiler); found != consumers.end())
+    found->second->resume_file_locals();
+}
+void forget_file_local_names(clang::CompilerInstance &compiler, const std::string &file) {
+  std::lock_guard<std::mutex> lock(consumers_mutex);
+  if (auto found = consumers.find(&compiler); found != consumers.end())
+    found->second->forget_file_locals(file);
 }
 void hide_source_definitions(clang::CompilerInstance &compiler,
                              const std::vector<std::string> &files) {

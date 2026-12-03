@@ -509,12 +509,16 @@ A leading `!` selects the shell; parenthesize a C++ negation, such as `(!x)`.
   list order. Files with identical compile options share one options scope.
 
   Names a file declares without external linkage (`static` functions and
-  variables, anonymous-namespace members, file-scope typedefs, `using
-  namespace`) belong to that file: two files can each define `static int
-  scale()`, and each calls its own. These names are not visible at the prompt
-  afterwards, nor to the other files, nor when one file is reloaded; use a
-  plain `%add <file>` to expose one file's internals. Macros a file defines
-  itself do not leak into the next file either.
+  variables, anonymous-namespace members, file-scope typedefs) belong to that
+  file: two files can each define `static int scale()`, and each calls its
+  own. The other files do not see these names, also when one file is reloaded,
+  but the prompt does once the batch is added: after adding a file with
+  `namespace X { namespace { int x = 0; } }`, `X::x` reads and writes the
+  variable the file's own functions use. A name that two files declare this
+  way is ambiguous at the prompt, and the error lists both. What a file
+  imports (`using namespace`, using-declarations, namespace aliases) stays
+  with the file, and macros a file defines itself do not leak into the next
+  file either.
 
   Without `--keep-going`, one failing file fails the whole command and the
   session is left as it was. With it, the files that load are kept, and files

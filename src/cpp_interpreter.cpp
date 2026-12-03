@@ -471,6 +471,18 @@ CppInterpreter::CppInterpreter(std::unique_ptr<clang::Interpreter> interp,
       interp_(std::move(interp)), jit_(jit), hooks_(*interp_, jit_), args_(std::move(args)),
       database_(std::move(database)), background_(std::make_unique<BackgroundState>()) {
   assembly_ = AssemblyCatalog::attach(jit_);
+  share_internal_variables(*interp_->getCompilerInstance(), [this](llvm::StringRef symbol) {
+    // Asks for the flags only: looking the address up would compile the
+    // module, and a block add leaves its files uncompiled until they are used.
+    auto flags = jit_.getExecutionSession().lookupFlags(
+        llvm::orc::LookupKind::Static,
+        {{&jit_.getMainJITDylib(), llvm::orc::JITDylibLookupFlags::MatchAllSymbols}},
+        llvm::orc::SymbolLookupSet(jit_.mangleAndIntern(symbol),
+                                   llvm::orc::SymbolLookupFlags::WeaklyReferencedSymbol));
+    if (flags) return !flags->empty();
+    llvm::consumeError(flags.takeError());
+    return false;
+  });
   source_reload_ = std::make_unique<SourceReload>(*interp_->getCompilerInstance());
   editor_pch_ = std::make_unique<EditorPchCache>();
   install_value_runtime();

@@ -70,8 +70,9 @@ struct SourceReload::Impl {
     std::size_t journal = 0;
   };
   bool batch = false;
-  // Roots added by a batch. Their file-local names stay hidden, also when one
-  // of them is reloaded, so reloading two of them does not make them collide.
+  // Roots added by a batch. Their file-local names are hidden from every other
+  // source file, also when one of them is reloaded, so reloading two of them
+  // does not make them collide.
   std::set<std::string> isolated;
   Checkpoint mark;
   std::vector<MacroChange> journal;
@@ -331,6 +332,7 @@ bool SourceReload::begin(const std::string &root, bool reload,
   state.skipped.clear();
   if (root.empty())
     return true;
+  suspend_file_local_names(state.compiler);
   if (state.batch)
     state.mark = {state.backups.size(), state.journal.size()};
   else
@@ -490,10 +492,14 @@ void SourceReload::finish(bool committed) {
     }
   }
   if (committed && state.reloading && state.isolated.count(state.root)) {
+    forget_file_local_names(compiler, state.root);
     hide_file_local_names(compiler, *compiler.getASTContext().getTranslationUnitDecl(),
                           state.root);
-    release_file_local_names(compiler, false);
+    expose_file_local_names(compiler);
   }
+  // A batch keeps the names of earlier batches hidden until it ends.
+  if (!state.batch)
+    resume_file_local_names(compiler);
   version_source_files(compiler, {});
   state.root.clear();
   state.pending.clear();
@@ -512,6 +518,7 @@ void SourceReload::finish(bool committed) {
 void SourceReload::begin_batch() {
   auto &state = *impl_;
   state.batch = true;
+  suspend_file_local_names(state.compiler);
   state.batch_roots.clear();
   state.journal.clear();
   state.root.clear();
@@ -591,6 +598,7 @@ void SourceReload::end_batch(bool committed) {
     }
   }
   version_source_files(state.compiler, {});
+  resume_file_local_names(state.compiler);
   state.backups.clear();
   state.loaded_backups.clear();
   state.journal.clear();

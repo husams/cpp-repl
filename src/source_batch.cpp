@@ -805,7 +805,7 @@ void SourceBatch::probe_resolve(const std::vector<Item*>& live) {
 
 void SourceBatch::rollback() {
   open_ = false;
-  release_file_local_names(compiler(), true);
+  restore_file_local_names(compiler());
   auto prepared = std::move(cpp_.prepared_definitions_);
   for (auto it = prepared->inputs.rbegin(); it != prepared->inputs.rend(); ++it)
     if (auto failure = undo_input(*cpp_.interp_, (*it)->TUPart)) {
@@ -905,7 +905,7 @@ void SourceBatch::finish_commit(const std::vector<Item*>& files) {
   }
   open_ = false;
   cpp_.source_reload_->end_batch(true);
-  release_file_local_names(compiler(), false);
+  expose_file_local_names(compiler());
   prepared.transaction->commit();
   cpp_.prepared_definitions_.reset();
   client_.reset();

@@ -21,14 +21,22 @@ void hide_source_definitions(clang::CompilerInstance &compiler,
 
 // Block add. After each file of a batch is parsed, hide the declarations that
 // have no external linkage and were written in that file, so the next file can
-// declare the same names. When the batch commits they stay hidden: they belong
-// to their file, and a later reload of another file must not see them. When it
-// is rolled back (restore true) they are made visible again first, so that
-// undoing the inputs finds every declaration where Clang expects it.
+// declare the same names. When the batch is rolled back they are made visible
+// again first (restore), so that undoing the inputs finds every declaration
+// where Clang expects it. When it commits (expose), the prompt may use what the
+// files declared; what they imported (`using namespace`, using-declarations,
+// namespace aliases) stays hidden.
 void hide_file_local_names(clang::CompilerInstance &compiler,
                            clang::TranslationUnitDecl &unit,
                            const std::string &file);
-void release_file_local_names(clang::CompilerInstance &compiler, bool restore);
+void restore_file_local_names(clang::CompilerInstance &compiler);
+void expose_file_local_names(clang::CompilerInstance &compiler);
+// The exposed names belong to their files: they are hidden while any source
+// file is parsed (suspend) and visible again afterwards (resume). A reloaded
+// file's earlier names are dropped (forget) while they are suspended.
+void suspend_file_local_names(clang::CompilerInstance &compiler);
+void resume_file_local_names(clang::CompilerInstance &compiler);
+void forget_file_local_names(clang::CompilerInstance &compiler, const std::string &file);
 
 // Staged definitions complete existing declarations and must retain their
 // original linker identities, rather than creating prompt redefinition versions.

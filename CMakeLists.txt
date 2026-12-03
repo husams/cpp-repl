@@ -114,7 +114,7 @@ if(REPLXX_NATIVE_PLATFORM_SUPPORTED)
   endif()
 endif()
 target_sources(cpp_interp PRIVATE ${REPLXX_NATIVE_SOURCE} src/assembly.cpp src/ir_inspection.cpp src/editor_ui.cpp src/editor_input.cpp src/editor_call.cpp
-  src/definition_shadowing.cpp src/source_reload.cpp src/interpreter_symbols.cpp src/definition_generation.cpp
+  src/definition_shadowing.cpp src/internal_variables.cpp src/source_reload.cpp src/interpreter_symbols.cpp src/definition_generation.cpp
   src/value_format.cpp src/value_capture.cpp)
 target_sources(cpp_interp PRIVATE src/execution_guard.cpp src/isolated_run.cpp)
 # Large-session performance helpers.
@@ -239,7 +239,8 @@ if(REPLXX_EXAMPLE_BUILD_TESTS)
   add_executable(cpp_interpreter_test tests/cpp_interpreter_test.cpp tests/assembly_test.cpp tests/ir_ast_test.cpp tests/pager_options_test.cpp tests/block_add_test.cpp tests/template_callables_test.cpp
     tests/toolchain_test.cpp
     tests/editor_context_test.cpp tests/editor_pch_test.cpp tests/editor_input_test.cpp tests/editor_call_test.cpp
-    tests/expression_values_test.cpp tests/repl_options_session_test.cpp tests/external_editor_test.cpp)
+    tests/expression_values_test.cpp tests/repl_options_session_test.cpp tests/external_editor_test.cpp
+    tests/internal_variables_test.cpp)
   add_executable(iterative_development_test tests/iterative_development_test.cpp)
   add_executable(definition_generation_test tests/definition_generation_test.cpp)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

@@ -389,6 +389,111 @@ TEST_F(BlockAdd, ReloadsOneFileOfABatchAndListsEveryFile) {
   EXPECT_EQ(cpp->evaluate("get_a()"), "(int) 11\n");
 }
 
+// The names a file declares without external linkage are hidden from the
+// other files, and visible at the prompt once the batch is added.
+TEST_F(BlockAdd, FileLocalNamesAreVisibleAtThePrompt) {
+  Tree tree;
+  tree.write("local/a.cpp",
+             "namespace X {\nnamespace {\nint x = 0;\n}\nint getx() { return x; }\n}\n"
+             "static int a_scale() { return 10; }\n"
+             "namespace { struct Local { int v = 7; }; enum Shade { dark = 4 }; }\n"
+             "using Count = long;\n"
+             "int a_value() { return a_scale() + Local().v + dark + int(sizeof(Count)); }\n");
+  tree.write("local/b.cpp",
+             "namespace X {\nnamespace {\nint y = 5;\n}\nint gety() { return y; }\n}\n"
+             "static const int b_limit = 3;\n"
+             "int b_value() { return b_limit; }\n");
+  ASSERT_TRUE(add({tree.path("local")}).ok);
+  EXPECT_EQ(cpp->evaluate("X::x"), "(int) 0\n");
+  ASSERT_TRUE(cpp->execute("X::x = 5;"));
+  EXPECT_EQ(cpp->evaluate("X::getx()"), "(int) 5\n");
+  EXPECT_EQ(cpp->evaluate("X::x + X::y"), "(int) 10\n");
+  ASSERT_TRUE(cpp->execute("X::y = 6;"));
+  EXPECT_EQ(cpp->evaluate("X::gety()"), "(int) 6\n");
+  EXPECT_EQ(cpp->evaluate("a_scale() + b_limit"), "(int) 13\n");
+  EXPECT_EQ(cpp->evaluate("Local().v + dark"), "(int) 11\n");
+  EXPECT_EQ(cpp->evaluate("int(sizeof(Count))"), "(int) 8\n");
+}
+
+TEST_F(BlockAdd, ANameTwoFilesDeclareIsAmbiguousAtThePrompt) {
+  Tree tree;
+  write_project(tree);
+  tree.write("proj/c_only.cpp", "static int only_here() { return 6; }\nint c_value() { return only_here(); }\n");
+  ASSERT_TRUE(add({tree.path("proj")}).ok);
+  // Both a_top.cpp and b_helper.cpp define a static scale().
+  EXPECT_FALSE(cpp->evaluate("scale()"));
+  EXPECT_EQ(cpp->evaluate("only_here()"), "(int) 6\n");
+  // As after a plain add, the prompt cannot define a name a file already uses.
+  EXPECT_FALSE(cpp->execute("int only_here() { return 99; }"));
+  EXPECT_EQ(cpp->evaluate("only_here() + top(1)"), "(int) 46\n");
+}
+
+TEST_F(BlockAdd, FileLocalNamesStayHiddenFromLaterSourceFiles) {
+  Tree tree;
+  tree.write("first/a.cpp", "static int scale() { return 10; }\nnamespace { int hits = 1; }\n"
+                            "int a_value() { return scale() + hits; }\n");
+  tree.write("first/b.cpp", "static int b_tag = 2;\nint b_value() { return b_tag; }\n");
+  ASSERT_TRUE(add({tree.path("first")}).ok);
+  // Calling a file's function from the prompt compiles it again there; the
+  // files below must still call their own function of that name.
+  EXPECT_EQ(cpp->evaluate("scale() + hits"), "(int) 11\n");
+  // A second batch, a plain add and a file that fails each declare the names again.
+  tree.write("second/c.cpp", "namespace { int hits = 100; }\nstatic int scale() { return 7; }\n"
+                             "int c_value() { return hits + scale() - 7; }\n");
+  tree.write("second/d.cpp", "int d_value() { return 4; }\n");
+  ASSERT_TRUE(add({tree.path("second")}).ok);
+  EXPECT_EQ(cpp->evaluate("c_value() + d_value()"), "(int) 104\n");
+  const auto plain = cpp->add_source(tree.write(
+      "plain.cpp", "static int scale() { return 3; }\nint plain_value() { return scale(); }\n"));
+  ASSERT_TRUE(plain.ok) << plain.message;
+  EXPECT_EQ(cpp->evaluate("plain_value()"), "(int) 3\n");
+  EXPECT_FALSE(cpp->add_source(tree.write("bad.cpp", "static int scale() { return missing_name; }\n")).ok);
+  EXPECT_EQ(cpp->evaluate("a_value()"), "(int) 11\n");
+  // The first batch's names are back at the prompt after each of them.
+  EXPECT_EQ(cpp->evaluate("b_value() + a_value()"), "(int) 13\n");
+  EXPECT_FALSE(cpp->evaluate("hits"));  // first/a.cpp and second/c.cpp
+  EXPECT_EQ(cpp->evaluate("a_value() + c_value()"), "(int) 111\n");
+  // A variable the prompt hides behind a type of the same name stays hidden
+  // when the next source file is added.
+  ASSERT_TRUE(cpp->execute("struct b_tag { int v = 6; };"));
+  ASSERT_TRUE(cpp->add_source(tree.write("more.cpp", "int more_value() { return 5; }\n")).ok);
+  EXPECT_EQ(cpp->evaluate("b_tag().v + more_value()"), "(int) 11\n");
+}
+
+TEST_F(BlockAdd, ReloadedBatchFileExposesItsNewNames) {
+  Tree tree;
+  const auto a = tree.write("live/a.cpp", "namespace { int level = 1; int gone = 8; }\n"
+                                          "int level_now() { return level + gone - 8; }\n");
+  tree.write("live/b.cpp", "namespace { int other = 2; }\nint other_now() { return other; }\n");
+  ASSERT_TRUE(add({tree.path("live")}).ok);
+  ASSERT_TRUE(cpp->execute("level = 5;"));
+  EXPECT_EQ(cpp->evaluate("level_now() + gone"), "(int) 13\n");
+  // A reload that fails leaves the names as they were.
+  tree.write("live/a.cpp", "namespace { int level = missing_name; }\n");
+  EXPECT_FALSE(cpp->reload_source(a).ok);
+  EXPECT_EQ(cpp->evaluate("level + other"), "(int) 7\n");
+  tree.write("live/a.cpp", "namespace { int level = 2; int extra = 9; }\n"
+                           "int level_now() { return level * 10; }\n");
+  const auto reloaded = cpp->reload_source(a);
+  ASSERT_TRUE(reloaded.ok) << reloaded.message;
+  EXPECT_EQ(cpp->evaluate("level + extra + other"), "(int) 13\n");
+  ASSERT_TRUE(cpp->execute("level = 3;"));
+  EXPECT_EQ(cpp->evaluate("level_now()"), "(int) 30\n");
+  EXPECT_FALSE(cpp->evaluate("gone"));
+}
+
+TEST_F(BlockAdd, WhatAFileImportsStaysWithTheFile) {
+  Tree tree;
+  tree.write("imports/api.hpp", "#pragma once\nnamespace lib { inline int item() { return 4; } }\n");
+  tree.write("imports/a.cpp", "#include \"api.hpp\"\nusing namespace lib;\nnamespace short_name = lib;\n"
+                              "int a_item() { return item() + short_name::item(); }\n");
+  tree.write("imports/b.cpp", "#include \"api.hpp\"\nusing lib::item;\nint b_item() { return item(); }\n");
+  ASSERT_TRUE(add({tree.path("imports")}).ok);
+  EXPECT_EQ(cpp->evaluate("a_item() + b_item() + lib::item()"), "(int) 16\n");
+  EXPECT_FALSE(cpp->evaluate("item()"));
+  EXPECT_FALSE(cpp->evaluate("short_name::item()"));
+}
+
 TEST_F(BlockAdd, AlreadyAddedFilesAreNotAddedAgain) {
   Tree tree;
   write_project(tree);

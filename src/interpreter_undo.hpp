@@ -4,6 +4,7 @@
 
 #include "diagnostic_scope.hpp"
 #include "execution_guard.hpp"
+#include "internal_variables.hpp"
 
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/DeclCXX.h"
@@ -162,6 +163,8 @@ inline llvm::Expected<clang::PartialTranslationUnit&> parse_input(clang::Interpr
   if (!parsed) {
     auto& context = interpreter.getASTContext();
     restore_lookup(context, context.getTranslationUnitDecl());
+  } else {
+    export_internal_variables(*interpreter.getCompilerInstance(), *parsed);
   }
   return parsed;
 }
@@ -172,6 +175,7 @@ inline llvm::Expected<clang::PartialTranslationUnit&> parse_input(clang::Interpr
 inline llvm::Error undo_input(clang::Interpreter& interpreter, clang::TranslationUnitDecl* tu) {
   if (tu) {
     detach_using_directives(tu);
+    discard_internal_variables(*interpreter.getCompilerInstance(), tu);
   }
   auto error = interpreter.Undo();
   if (!error && tu) {
